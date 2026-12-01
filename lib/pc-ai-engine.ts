@@ -11,7 +11,7 @@ export async function pcAiEngine(port: number, path: string, init: RequestInit =
   return pcAiRequest(`/engine/${port}${path}`, init);
 }
 
-export async function pcAiRequest(path: string, init: RequestInit = {}, owner?: string) {
+export async function pcAiRequest(path: string, init: RequestInit = {}, owner?: string, deadlineMs = 120_000) {
   if (!/^\/internal\/capacity$/.test(path) && !/^\/engine\/(?:11434\/api\/chat|8766\/transcribe|8767\/(?:voices|health|synthesize|stream)|8780\/health)$/.test(path) && !/^\/tester\/(?:start|prepare-opening|extract|listen|turn|draft|commit|cancel|interrupt|stop|ping|playback-complete)$/.test(path)) throw Error("Unsupported PC AI operation");
   const base = new URL(process.env.SHAHVEX_PC_AI_URL || "");
   const key = process.env.SHAHVEX_PC_AI_SECRET;
@@ -37,7 +37,7 @@ export async function pcAiRequest(path: string, init: RequestInit = {}, owner?: 
   }
   const upstream = await fetch(new URL(path, base), {
     ...init, headers, redirect: "error", cache: "no-store",
-    signal: AbortSignal.any([init.signal || new AbortController().signal, AbortSignal.timeout(120_000)]),
+    signal: AbortSignal.any([init.signal || new AbortController().signal, AbortSignal.timeout(deadlineMs)]),
   });
   // fetch decodes Cloudflare gzip/br bodies but retains wire-format headers.
   // Reusing those headers makes the browser decode the already decoded body again.

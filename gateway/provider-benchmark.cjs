@@ -1,10 +1,10 @@
 'use strict';
-// Review-only isolated benchmark. Imported nowhere in the production Gateway.
+// Provider streaming adapter and isolated benchmark runner.
 const {createHash}=require('node:crypto');
 const {PhraseStream}=require('./phrase-stream.cjs');
 const GROQ_MODEL='llama-3.1-8b-instant';
 const LIMIT=7164;
-function adapter(provider,{key,fetcher=fetch,model=GROQ_MODEL,timeoutMs=60000,maxCompletionTokens=120}={}){
+function adapter(provider,{key,fetcher=fetch,model=GROQ_MODEL,timeoutMs=60000,maxCompletionTokens=120,onUsage}={}){
   if(!['ollama','groq'].includes(provider))throw Error('Unsupported benchmark provider');
   if(!Number.isInteger(maxCompletionTokens)||maxCompletionTokens<32||maxCompletionTokens>512)throw Error('Invalid bounded completion allowance');
   if(provider==='groq'&&(typeof key!=='string'||!key.trim()||/[\r\n]/.test(key)))throw Error('Private Groq key required');
@@ -26,6 +26,7 @@ function adapter(provider,{key,fetcher=fetch,model=GROQ_MODEL,timeoutMs=60000,ma
       else {
         for(const source of [unit.usage,unit.x_groq?.usage])if(source)for(const k of ['prompt_tokens','completion_tokens','total_tokens','prompt_time','completion_time','queue_time','total_time'])if(Number.isFinite(source[k]))usage[k]=source[k];
         for(const source of [unit.usage,unit.x_groq?.usage])if(Number.isFinite(source?.completion_tokens_details?.reasoning_tokens))usage.reasoning_tokens=source.completion_tokens_details.reasoning_tokens;
+        for(const source of [unit.usage,unit.x_groq?.usage])if(Number.isFinite(source?.prompt_tokens_details?.cached_tokens))usage.cached_tokens=source.prompt_tokens_details.cached_tokens;
         if(!Array.isArray(unit.choices))throw Error('Invalid choices');
         if(unit.choices.length){const choice=unit.choices[0];if(choice.index!==0||choice.delta?.tool_calls)throw Error('Unexpected completion');if(typeof choice.delta?.reasoning==='string')reasoningCharacters+=choice.delta.reasoning.length;content(choice.delta?.content??'');if(choice.finish_reason)terminal={finish_reason:['stop','length','tool_calls','content_filter','function_call'].includes(choice.finish_reason)?choice.finish_reason:'unknown'};}
       }
@@ -51,9 +52,11 @@ function adapter(provider,{key,fetcher=fetch,model=GROQ_MODEL,timeoutMs=60000,ma
       const knownNetwork=new Set(['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENETUNREACH','EACCES','EPERM','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_SOCKET','UNABLE_TO_VERIFY_LEAF_SIGNATURE','CERT_HAS_EXPIRED','ERR_TLS_CERT_ALTNAME_INVALID']);
       const chain=[e,e.cause,...(e.cause?.errors||[])];const networkCode=chain.map(x=>x?.code).find(c=>knownNetwork.has(c))||null;
       const error=Error(combined.aborted?'Benchmark cancelled or timed out':/^Provider HTTP \d+$/.test(e.message)?e.message:'Provider stream failed integrity/compatibility validation');
-      error.benchmarkDiagnostic={httpStatus:response?.status??null,phase,groqErrorCode,networkCode,timeoutStage:deadline.aborted?phase:networkCode?.includes('TIMEOUT')?phase:null,clientDeadlineExpired:deadline.aborted,callerCancelled:signal.aborted,deadlineMs:timeoutMs,headersMs,receivedBytes:bytes,contentCharacters:text.length,reasoningCharacters,finishReason:terminal?.finish_reason||terminal?.done_reason||null,doneMarker:finished};throw error;
+      const retryAfter = response?.headers?.get('retry-after');
+      const retryAfterMs = !retryAfter ? null : /^\d+(?:\.\d+)?$/.test(retryAfter) ? Math.round(Number(retryAfter)*1000) : Date.parse(retryAfter)-Date.now();
+      error.benchmarkDiagnostic={httpStatus:response?.status??null,retryAfterMs:Number.isFinite(retryAfterMs)?Math.max(0,retryAfterMs):null,phase,groqErrorCode,networkCode,timeoutStage:deadline.aborted?phase:networkCode?.includes('TIMEOUT')?phase:null,clientDeadlineExpired:deadline.aborted,callerCancelled:signal.aborted,deadlineMs:timeoutMs,headersMs,receivedBytes:bytes,contentCharacters:text.length,reasoningCharacters,finishReason:terminal?.finish_reason||terminal?.done_reason||null,doneMarker:finished};throw error;
     }
-    finally{controller.abort();try{if(reader){await reader.cancel();reader.releaseLock();}else await response?.body?.cancel();}catch{}}
+    finally{onUsage?.(usage,response);controller.abort();try{if(reader){await reader.cancel();reader.releaseLock();}else await response?.body?.cancel();}catch{}}
   };
 }
 function cases(){

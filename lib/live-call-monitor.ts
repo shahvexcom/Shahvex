@@ -4,7 +4,7 @@ import { db } from "@/lib/database";
 import { ADMIN_SESSION_COOKIE, readSession } from "@/lib/session";
 import { requireApprovedBpo } from "@/lib/bpo-session";
 
-export async function liveCallMonitor(portal: "admin" | "bpo", params: URLSearchParams) {
+export async function liveCallMonitor(portal: "admin" | "bpo", params: URLSearchParams, focused?: { ids: string[]; callId: string }) {
   const session = portal === "bpo" ? await requireApprovedBpo()
     : await readSession((await cookies()).get(ADMIN_SESSION_COOKIE)?.value);
   if (!session || session.role !== (portal === "bpo" ? "BPO" : "ADMIN")) {
@@ -13,9 +13,10 @@ export async function liveCallMonitor(portal: "admin" | "bpo", params: URLSearch
   const scope = portal === "bpo"
     ? "EXISTS (SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=c.agent_id AND b.bpo_id=$1)"
     : "NOT EXISTS (SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=c.agent_id)";
-  const values: string[] = portal === "bpo" ? [session.agentId] : [];
-  const cursorAt = params.get("before");
-  const cursorId = params.get("id");
+  const values: (string | string[])[] = portal === "bpo" ? [session.agentId] : [];
+  const individual = focused ? `AND c.agent_id=ANY($${values.push(focused.ids)}::text[]) AND c.id=$${values.push(focused.callId)} AND c.telephony_provider IN ('VICIDIAL','AUDIOSOCKET')` : "";
+  const cursorAt = focused ? null : params.get("before");
+  const cursorId = focused ? null : params.get("id");
   if ((cursorAt !== null || cursorId !== null) &&
       (!cursorAt || !cursorId || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(cursorAt) ||
        !Number.isFinite(Date.parse(cursorAt)))) {
@@ -35,10 +36,11 @@ export async function liveCallMonitor(portal: "admin" | "bpo", params: URLSearch
     to_char(c.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') history_at
     FROM agent_calls c JOIN agents a ON a.id=c.agent_id
     WHERE a.deleted_at IS NULL AND c.telephony_provider IN ('VICIDIAL','AUDIOSOCKET') AND ${scope}
-    AND (${historyOnly ? `NOT (${live}) ${cursor}` : `${live} OR COALESCE(c.ended_at,c.updated_at) >= NOW()-INTERVAL '30 minutes'`})
+    ${focused ? individual : `AND (${historyOnly ? `NOT (${live}) ${cursor}` : `${live} OR COALESCE(c.ended_at,c.updated_at) >= NOW()-INTERVAL '30 minutes'`})`}
     ORDER BY c.created_at DESC,c.id DESC
     ${historyOnly ? "LIMIT 51" : ""}`, values);
   const headers = { "Cache-Control": "no-store" };
+  if (focused) return Response.json({ calls: result.rows }, { headers });
   if (historyOnly) {
     const calls = result.rows.slice(0, 50);
     return Response.json({ calls, has_more: result.rows.length > 50 }, { headers });

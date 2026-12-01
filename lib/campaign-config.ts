@@ -1,10 +1,72 @@
 import { z } from "zod";
+export const CAMPAIGN_SCRIPT_MAX_LENGTH = 500_000;
+export const ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH = 80_000;
+export const CAMPAIGN_AI_EXTRACTION_MAX_LENGTH = 16_000;
+
+export const campaignScriptSections = [
+ ['goal', 'Goal'], ['task', 'Task'], ['behaviour', 'Behaviour'], ['pitch', 'Pitch'],
+ ['disclosure', 'Disclosure'], ['instructions', 'Strict agent instructions'], ['faqs', 'FAQs'],
+ ['faqInScript', 'In-script FAQs'], ['faqOutOfScript', 'Out-of-script FAQs'],
+ ['restrictions', 'Restrictions'], ['qualification', 'Qualification'], ['leadFields', 'Required lead fields'],
+ ['transfer', 'Transfer'], ['hangup', 'Hangup'], ['fallback', 'Fallback'], ['other', 'Other script content'],
+] as const;
+
+type SectionKey = typeof campaignScriptSections[number][0];
+const sectionAliases = new Map<string, SectionKey>([
+ ...campaignScriptSections.map(([key, label]) => [label.toLowerCase(), key] as const),
+ ['behavior', 'behaviour'], ['instructions', 'instructions'], ['strict instructions', 'instructions'],
+ ['qualification questions', 'qualification'], ['qualification scenarios', 'qualification'],
+ ['script faqs', 'faqInScript'], ['out of script faqs', 'faqOutOfScript'],
+ ['in script faqs', 'faqInScript'], ['out-of-topic faqs', 'faqOutOfScript'], ['faq', 'faqs'], ['frequently asked questions', 'faqs'], ['lead fields', 'leadFields'],
+ ['transfer conditions', 'transfer'], ['transfer scenarios', 'transfer'],
+ ['hang up', 'hangup'], ['hangup scenarios', 'hangup'], ['fallback rules', 'fallback'],
+]);
+
+export function readCampaignSections(script: string) {
+ const sections: Partial<Record<SectionKey, string>> = {};
+ let current: SectionKey = 'other';
+ let lines: string[] = [];
+ let found = false;
+ const flush = () => {
+  const content = lines.join('\n').trim();
+  if (content) sections[current] = [sections[current], content].filter(Boolean).join('\n\n');
+  lines = [];
+ };
+ for (const line of script.split(/\r?\n/)) {
+  const heading = line.trim().replace(/^#{1,6}\s*/, '').replace(/^\d{1,2}\s*[.):]\s*/, '').replace(/\*\*/g, '');
+  const [, label, inline = ''] = /^([^:]{1,65})(?::(.*))?$/.exec(heading) || [];
+  const normalizedLabel = label?.trim().replace(/[’']/g, '').replace(/\s+\([^)]*\)$/, '').toLowerCase();
+  const inFaq: boolean = current === 'faqs' || current === 'faqInScript' || current === 'faqOutOfScript';
+  const faqCategory: SectionKey | undefined = inFaq && /^(?:in|out(?:[ -]of)?)[ -](?:the[ -])?script$/.test(normalizedLabel || '')
+   ? normalizedLabel?.startsWith('in') ? 'faqInScript' : 'faqOutOfScript'
+   : undefined;
+  const key: SectionKey | undefined = faqCategory || sectionAliases.get(normalizedLabel || '');
+  if (!key) {
+   lines.push(line);
+   continue;
+  }
+  flush();
+  current = key;
+  found = true;
+  if (inline.trim()) lines.push(inline.trim());
+ }
+ flush();
+ return found ? sections : null;
+}
+
+export const campaignCallControls=z.object({
+ maxDurationSeconds:z.number().int().min(1).max(86400).nullable().default(null),
+ silenceSeconds:z.number().int().min(1).max(600).nullable().default(null),
+}).strict();
+
 export const campaignSettings=z.object({
+ callControls:campaignCallControls.optional(),
  companyName:z.string().max(100).default(''),goal:z.string().max(4000).default(''),task:z.string().max(4000).default(''),
  instructions:z.string().max(12000).default(''),knowledge:z.string().max(12000).default(''),behavior:z.string().max(6000).default(''),
  qualificationQuestions:z.array(z.string().max(1000)).max(40).default([]),requiredLeadFields:z.array(z.string().min(1).max(60)).max(30).default([]),
  transferConditions:z.string().max(4000).default(''),refusalHandling:z.string().max(4000).default(''),endBehavior:z.string().max(4000).default(''),
  disclosure:z.string().max(1000).default(''),recordingNotice:z.string().max(1000).default(''),
+ scriptSections:z.partialRecord(z.enum(campaignScriptSections.map(([key])=>key)),z.string().max(CAMPAIGN_SCRIPT_MAX_LENGTH)).optional(),
  leadFieldMap:z.record(z.string().max(60),z.string().regex(/^[a-zA-Z][\w]{0,63}$/)).default({}),
  commentLimit:z.number().int().min(80).max(65535).default(255),
  speed:z.literal(1).default(1),pitch:z.literal(0).default(0), // Installed TTS does not advertise these controls.

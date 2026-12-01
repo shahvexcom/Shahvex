@@ -17,20 +17,20 @@ async function until(predicate) {
   assert.fail('Expected bridge event did not arrive');
 }
 
-async function fixture(handle, {initialSilence = false, first = 'customer', score = 0, connectedAt} = {}) {
+async function fixture(handle, {initialSilence = false, first = 'customer', score = 0, connectedAt, groq = false, silenceSeconds, maxCallDurationSeconds} = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'customer-silence-'));
   const callId = crypto.randomUUID();
   const secret = 'silence-fixture-'.repeat(4);
   const requests = [];
   const bridge = createBridge({
     siteUrl: 'https://fixture.invalid', connectionId: crypto.randomUUID(), secret, spoolDir: dir,
-    resolveRegistration: async uuid => ({uuid,audioUuid:uuid,externalCallId:'direct-'+uuid.replaceAll('-',''),agentUser:'fixture'}),
+    resolveRegistration: async uuid => ({uuid,audioUuid:uuid,externalCallId:'direct-'+uuid.replaceAll('-',''),agentUser:groq?'78624':'fixture'}),
     logger: () => {},
     enforceInitialSilence: initialSilence, createSpeechScorer: () => async () => score,
     fetchImpl: async (_url, init) => {
       const request = JSON.parse(init.body);
       requests.push(request);
-      if (request.action === 'connected') return Response.json({callId, first, mediaReady:true, connectedAt});
+      if (request.action === 'connected') return Response.json({callId, first, mediaReady:true, connectedAt, silenceSeconds, maxCallDurationSeconds});
       return await handle(request, init) || Response.json({saved:true});
     },
   });
@@ -39,7 +39,9 @@ async function fixture(handle, {initialSilence = false, first = 'customer', scor
   const socket = net.connect(bridge.audio.address().port, '127.0.0.1');
   socket.resume();
   await new Promise(resolve => socket.once('connect', resolve));
-  socket.write(packet(1, crypto.randomBytes(16)));
+  const uuid = crypto.randomBytes(16);
+  if (groq) uuid.writeUInt16BE(0x3554);
+  socket.write(packet(1, uuid));
   await until(() => requests.some(request => request.action === 'connected'));
   return {
     requests, socket,
@@ -487,4 +489,94 @@ test('customer-first silence plays one intro at eight seconds and requests hangu
     Date.now = actualNow;
     await f.close();
   }
+});
+
+test('Groq dialer hangs up after ten seconds of initial silence or silence after playback', async () => {
+  const actualNow = Date.now;
+  for (const callerSpoke of [false, true]) {
+    let now = actualNow();
+    Date.now = () => now;
+    const f = await fixture(request => {
+      if (request.action === 'listen') return Response.json({text:'Hello',confidence:0.99});
+      if (request.action === 'turn') return audioReply(request, 80);
+      if (request.action === 'hangup') return Response.json({syncPending:true,nativeHangupPending:true});
+    }, {groq:true, score:0.6});
+    try {
+      if (callerSpoke) {
+        f.speak();
+        await until(() => f.requests.some(request => request.action === 'playback-complete'));
+        now += 1000;
+        await wait(150);
+      }
+      const hangups = () => f.requests.filter(request => request.action === 'hangup');
+      now += 9999;
+      await wait(150);
+      assert.equal(hangups().length, 0);
+      now++;
+      await until(() => hangups().length === 1);
+      assert.equal(hangups()[0].endInitiation.reason, callerSpoke ? 'customer_silence_timeout' : 'no_customer_speech_deadline');
+      await until(() => f.socket.destroyed);
+      assert.ok(!f.requests.some(request => request.silenceStep));
+    } finally {
+      Date.now = actualNow;
+      await f.close();
+    }
+  }
+});
+
+test('Groq opening uses the configured campaign silence duration', async () => {
+  const actualNow = Date.now;
+  let now = actualNow();
+  Date.now = () => now;
+  const f = await fixture(request => {
+    if (request.action === 'turn') return audioReply(request, 80);
+    if (request.action === 'hangup') return Response.json({syncPending:true,nativeHangupPending:true});
+  }, {groq:true, score:0.6, silenceSeconds:4});
+  try {
+    const hangups = () => f.requests.filter(request => request.action === 'hangup');
+    now += 3999;
+    await wait(150);
+    assert.equal(hangups().length, 0);
+    now++;
+    await until(() => hangups().length === 1);
+    assert.equal(hangups()[0].endInitiation.reason,'no_customer_speech_deadline');
+  } finally {
+    Date.now = actualNow;
+    await f.close();
+  }
+});
+
+test('strict calls send the maximum-duration event to the script before hangup', async () => {
+  const actualNow = Date.now;
+  let now = actualNow();
+  Date.now = () => now;
+  const f=await fixture(request=>{
+    if(request.action==='turn')return audioReply(request,80,[
+      {type:'strict-script'}, ...(request.silenceStep===4 ? [{type:'handoff-announcement',announcement:'I will connect you.'}] : []),
+    ]);
+    if(request.action==='playback-complete')return Response.json({saved:true});
+  },{groq:true,first:'ai',silenceSeconds:8,maxCallDurationSeconds:3});
+  try {
+    await until(()=>f.requests.some(request=>request.action==='playback-complete'));
+    now+=3000;
+    await until(()=>f.requests.some(request=>request.action==='turn'&&request.silenceStep===4));
+    assert.ok(!f.requests.some(request=>request.action==='hangup'));
+  } finally {
+    Date.now=actualNow;
+    await f.close();
+  }
+});
+
+test('a Groq 429 closes the AudioSocket and reports the exact hangup reason', async () => {
+  const f=await fixture(request=>{
+    if(request.action==='turn') return new Response(JSON.stringify({
+      type:'end_call', reason:'groq_rate_limit', immediate:true, turnId:request.eventId,
+    })+'\n');
+    if(request.action==='hangup') return Response.json({syncPending:true,nativeHangupPending:true});
+  },{groq:true,first:'ai'});
+  try {
+    await until(()=>f.requests.some(request=>request.action==='hangup'));
+    assert.equal(f.requests.find(request=>request.action==='hangup').endInitiation.reason,'groq_rate_limit');
+    await until(()=>f.socket.destroyed);
+  } finally { await f.close(); }
 });

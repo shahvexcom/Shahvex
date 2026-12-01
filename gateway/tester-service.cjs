@@ -9,7 +9,7 @@ const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const ts = require('typescript');
 const root = path.resolve(__dirname, '..');
-const allowed = new Set(['agent-context-answer', 'agent-test', 'agent-test-session', 'agent-test-stream', 'agent-test-audio', 'agent-test-speculative', 'agent-script-extraction', 'agent-script-details']);
+const allowed = new Set(['agent-context-answer', 'agent-test', 'agent-test-session', 'agent-test-stream', 'agent-test-audio', 'agent-test-speculative', 'agent-script-extraction', 'agent-script-details', 'campaign-config']);
 function loader() {
   const cache = new Map();
   function load(name) {
@@ -37,7 +37,7 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
     const expected = Buffer.from(secret);
     if (got.length !== expected.length || !crypto.timingSafeEqual(got, expected)) return json(401, { error: 'Unauthorized' });
     const url = new URL(request.url);
-    if(url.pathname==='/internal/status'&&request.method==='GET')return json(200,{sessions:ai.sessions.size,busy:[...ai.sessions.values()].filter(s=>s.busy).length,capacity:maxSessions,flowRevision:FLOW_REVISION});
+    if(url.pathname==='/internal/status'&&request.method==='GET')return json(200,{sessions:ai.sessions.size,busy:[...ai.sessions.values()].filter(s=>s.busy).length,capacity:maxSessions,flowRevision:FLOW_REVISION,groqPilotRevision:4});
     if(url.pathname==='/internal/capacity'&&!url.search){
       if(!capacityControl)return json(503,{error:'Capacity management is not configured'});
       if(request.method==='GET'){try{return json(200,await capacityControl.read(maxSessions));}catch{return json(503,{error:'Cannot read live call capacity; check the audio bridges'});}}
@@ -96,15 +96,29 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
     if (match[1] === 'prepare-opening') {
       let input;
       try { input = JSON.parse(body.toString()); } catch { return json(400, {error:'Invalid JSON'}); }
-      const parsed = ai.testConfig.safeParse(input);
+      const parsed = (ai.vicidialTestConfig || ai.testConfig).safeParse(input);
       if (!parsed.success) return json(400, {error:'Invalid configuration'});
       try {
-        const {briefAgentOpening, rephrasedAgentOpening} = load('agent-context-answer');
-        const openings = [briefAgentOpening(parsed.data), rephrasedAgentOpening(parsed.data)].filter(Boolean);
-        for (const text of openings) await load('agent-test-stream').streamAgentReply({
-          messages:[], fixedSpeech:text, voice:parsed.data.voice, openingAudio:true, cacheAudio:true,
+        const {briefAgentOpening, dialerIntroduction, rephrasedAgentOpening} = load('agent-context-answer');
+        const cacheRevision = parsed.data.replyProvider === 'groq' ? require('./dialer-reply-provider.cjs').dialerScriptRevision(parsed.data) : undefined;
+        const openings = cacheRevision ? [dialerIntroduction(parsed.data)] : [briefAgentOpening(parsed.data), rephrasedAgentOpening(parsed.data)];
+        if (parsed.data.replyProvider === 'groq' && parsed.data.first === 'ai') openings.push('Hello.');
+        for (const text of openings.filter(Boolean)) await load('agent-test-stream').streamAgentReply({
+          messages:[], fixedSpeech:text, voice:parsed.data.voice, openingAudio:true, cacheAudio:true, cacheRevision,
           signal:request.signal, engine:ai.engine, send:async()=>{}, timing:async()=>{}, onText:()=>{},
         });
+        if (cacheRevision) {
+          const {strictCampaign, scriptedAgeAction} = require('./strict-campaign.cjs');
+          const sections = strictCampaign(parsed.data.script);
+          const transfer = sections && scriptedAgeAction(sections);
+          if (transfer?.speech) {
+            const {liveScriptPlayback} = require('./lauren-playback.cjs');
+            await load('agent-test-stream').streamAgentReply({
+              ...liveScriptPlayback(ai.engine, transfer.speech, true),
+              messages:[],voice:'lauren',signal:request.signal,send:async()=>{},timing:async()=>{},onText:()=>{},
+            });
+          }
+        }
         if (parsed.data.voice === 'lauren' && input.prepareScript === true) {
           const {scriptQuestionProgress} = require('./reply-integrity.cjs');
           const {rephraseQuestion,questionContinuation} = require('./conversation-resume.cjs');
@@ -113,10 +127,17 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
             speech, 'Great, '+speech, 'Got it, '+speech,
             'Of course, '+rephraseQuestion(speech), questionContinuation(speech),
           ]));
+          if (cacheRevision) {
+            phrases.add('Thank you for your time. Goodbye.');
+            const {campaignFaqs, preparedReplies} = require('./dialer-qualification.cjs');
+            for (const line of Object.values(preparedReplies)) phrases.add(line);
+            for (const {answer} of campaignFaqs(parsed.data)) phrases.add(answer);
+          }
           phrases.add('It helps me understand which part of the review applies to you.');
           for (const reply of require('./health-side-topic.cjs').preparedSideReplies) phrases.add(reply);
           const purpose = require('./conversation-flow.cjs').scriptPurpose(parsed.data);
           if (purpose) {
+            if (cacheRevision) phrases.add(purpose);
             phrases.add('Great, '+purpose);
             phrases.add("I'm doing well, thank you for asking. "+purpose);
           }
@@ -124,19 +145,21 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
           for (const line of [configuredTransferOffer(parsed.data.script), configuredTransferAnnouncement(parsed.data.script),
             requestedTransferAnnouncement(parsed.data.script)].filter(Boolean)) phrases.add(line);
           for (const text of phrases) await load('agent-test-stream').streamAgentReply({
-            messages:[],fixedSpeech:text,voice:'lauren',preparedAudio:true,signal:request.signal,
+            messages:[],fixedSpeech:text,voice:'lauren',preparedAudio:true,cacheRevision,signal:request.signal,
             engine:ai.engine,send:async()=>{},timing:async()=>{},onText:()=>{},
           });
-          return json(200, {cached:openings.length>0,preparedScriptPhrases:phrases.size});
+          return json(200, {cached:openings.some(Boolean),preparedScriptPhrases:phrases.size});
         }
-        return json(200, {cached:openings.length>0});
+        return json(200, {cached:openings.some(Boolean)});
       } catch { return json(503, {error:'Opening audio preparation failed'}); }
     }
     if (match[1] === 'start') {
       if(capacityChanging)return json(409,{error:'Call capacity is updating; retry shortly'});
-      if (body.length > 70000) return json(413, { error: 'Configuration too large' });
+      const vicidialOwner = owner.startsWith('vici-') && !owner.startsWith('vici-console-');
+      if (body.length > (vicidialOwner ? 600000 : 70000)) return json(413, { error: 'Configuration too large' });
       let input; try { input = JSON.parse(body.toString()); } catch { return json(400, { error: 'Invalid JSON' }); }
-      const parsed = ai.testConfig.safeParse(input.config);
+      const configSchema = vicidialOwner && input.requirePlaybackAck === true && ai.vicidialTestConfig ? ai.vicidialTestConfig : ai.testConfig;
+      const parsed = configSchema.safeParse(input.config);
       if (!parsed.success || typeof input.agentId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(input.agentId)) return json(400, { error: 'Invalid configuration' });
       let config=parsed.data;
       if(input.deriveFromScript===true){
@@ -150,7 +173,13 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
       // No awaits between admission and allocation; single-process admission is atomic.
       const others = [...ai.sessions.values()].filter(s => s.owner !== owner).length;
       if (others >= maxSessions) return json(429, { error: 'Another test session is active. End that session and try again.', code:'CAPACITY' });
-      const sessionId=ai.newTest(owner,input.agentId,config);
+      const groqKey = input.groqKey;
+      if (groqKey !== undefined &&
+          (typeof groqKey !== 'string' || groqKey.length < 8 || groqKey.length > 2000 || /[\r\n]/.test(groqKey) ||
+           require('./dialer-reply-provider.cjs').dialerReplyProvider(owner,input.agentId,config.replyProvider) !== 'groq')) {
+        return json(400, { error: 'Invalid conversation credential' });
+      }
+      const sessionId=ai.newTest(owner,input.agentId,config,groqKey);
       const session=ai.sessions.get(sessionId);
       if(session)session.requirePlaybackAck=input.requirePlaybackAck===true;
       return json(200, { id:sessionId,flowRevision:FLOW_REVISION,...(input.deriveFromScript===true?{derivedFromScript:true}:{}) });

@@ -93,6 +93,9 @@ function isVoicemailGreeting(value, recent = []) {
     /\bthank you for calling\b[\s\S]{0,100}\b(?:one|1|two|2)\b/i.test(context)
   )
     return true;
+  // Spanish carrier prompt observed with pauses between the number and message.
+  if (/\b(?:deje|grabe) (?:su|un) mensaje\b.{0,40}\bdespu[eé]s del (?:tono|pitido)\b/iu.test(context.replace(/[.!?,:;]+/g, ' ')))
+    return true;
   // A call-screening recorder is also a machine, not a customer answering a question.
   const screening =
     /\brecord (?:your |a )?name(?:[\s,]+and)? (?:the |your )?reason for (?:(?:the|your) )?call(?:ing)?\b/i.test(

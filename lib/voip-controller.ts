@@ -11,22 +11,28 @@ import { testVicidial, readVicidialVersion, vicidialURL } from "./vicidial";
 import { vicidialLiveConfig, missingVicidialSetup } from "./vicidial-config";
 import { requestBridge } from "./vicidial-bridge";
 type Portal = "admin" | "bpo";
-const connection = z.object({ action: z.literal("save"), id: z.string().max(100).optional(), name: z.string().trim().min(2).max(80), serverUrl: z.string().max(500), username: z.string().trim().min(2).max(20).regex(/^[\w-]+$/), secret: z.string().min(1).max(2000).optional(), method: z.literal("NON_AGENT_API"), enabled: z.boolean(), liveConfig: vicidialLiveConfig.omit({ bridgeUrl: true, directAudioMode: true, directAudioLines: true }).strip().optional(), recordingSecret: z.string().min(1).max(2000).optional() });
+const connection = z.object({ action: z.literal("save"), id: z.string().max(100).optional(), name: z.string().trim().min(2).max(80), serverUrl: z.string().max(500), username: z.string().trim().min(2).max(20).regex(/^[\w-]+$/), secret: z.string().min(1).max(2000).optional(), method: z.literal("NON_AGENT_API"), enabled: z.boolean(), bridge: z.object({ url: z.string().trim().min(1).max(500), secret: z.string().min(32).max(2000) }).optional(), liveConfig: vicidialLiveConfig.omit({ bridgeUrl: true, directAudioMode: true, directAudioLines: true }).strip().optional(), recordingSecret: z.string().min(1).max(2000).optional() });
 const routing = z.object({ action: z.literal("assign"), agentId: z.string().max(100), connectionId: z.string().max(100), direction: z.enum(["INBOUND","OUTBOUND"]), campaignId: z.string().trim().max(80), inboundDid: z.string().trim().max(80), inGroup: z.string().trim().max(80), routingDestination: z.string().trim().max(160) }).refine(v => v.direction === "OUTBOUND" ? Boolean(v.campaignId) : Boolean(v.inboundDid || v.inGroup || v.routingDestination), { message: "Specify an outbound campaign or an inbound routing destination" });
 const publicColumns = `id,name,server_url,username,method,enabled,status,last_tested_at,status_message,revision,updated_at,live_config,media_verified_at,(bridge_secret_ciphertext IS NOT NULL) AS "hasBridgeSecret"`;
 const reply = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
 export const controllerAgentSQL = `(a.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=a.id) AND NOT EXISTS (SELECT 1 FROM admin_agent_owners o JOIN agents tenant ON tenant.id=o.owner_id WHERE o.agent_id=a.id AND tenant.role='BPO'))`;
 export const ownedAgentSQL = `(EXISTS (SELECT 1 FROM admin_agent_owners o WHERE o.agent_id=a.id AND o.owner_id=$1 AND o.verified=TRUE) OR EXISTS (SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=a.id AND b.bpo_id=$1))`;
+function bridgeCredentials(rawUrl: string, secret: string) {
+  const url = new URL(rawUrl);
+  vicidialURL(rawUrl);
+  if (url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
+    throw Error("Enter an audio bridge origin without a path or credentials");
+  }
+  return { url: url.origin, secret };
+}
 function bridgeDefaults() {
   const secret = process.env.SHAHVEX_VICIDIAL_BRIDGE_SECRET;
+  if (!secret || secret.length < 32 || secret.length > 2000) return null;
   try {
-    const url = new URL(process.env.SHAHVEX_VICIDIAL_BRIDGE_URL || "");
-    vicidialURL(url.origin);
-    if (url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password && secret && secret.length >= 32 && secret.length <= 2000) {
-      return { url: url.origin, secret };
-    }
-  } catch { /* Report missing server configuration without exposing credentials. */ }
-  return null;
+    return bridgeCredentials(process.env.SHAHVEX_VICIDIAL_BRIDGE_URL || "", secret);
+  } catch {
+    return null;
+  }
 }
 type ConnectionInput = z.infer<typeof connection>;
 async function saveLiveSettings(client: { query: (sql: string, args: unknown[]) => Promise<{rows: Record<string, unknown>[]}> }, id: string, owner: string, v: ConnectionInput, bridge: ReturnType<typeof bridgeDefaults>) {
@@ -38,14 +44,14 @@ async function saveLiveSettings(client: { query: (sql: string, args: unknown[]) 
         FROM jsonb_array_elements(COALESCE(live_config->'directAudioLines','[]'::jsonb)) line
         WHERE NOT (($1::jsonb->'remoteUsers') ? (line->>'remoteUser'))
       )) ELSE '{}'::jsonb END ||
-      CASE WHEN $6::text IS NOT NULL AND (NULLIF(live_config->>'bridgeUrl','') IS NULL OR bridge_secret_ciphertext IS NULL)
+      CASE WHEN $6::text IS NOT NULL AND ($7::boolean OR NULLIF(live_config->>'bridgeUrl','') IS NULL OR bridge_secret_ciphertext IS NULL)
         THEN jsonb_build_object('bridgeUrl',$6::text) ELSE '{}'::jsonb END,
-    bridge_secret_ciphertext=CASE WHEN $6::text IS NOT NULL AND (NULLIF(live_config->>'bridgeUrl','') IS NULL OR bridge_secret_ciphertext IS NULL)
+    bridge_secret_ciphertext=CASE WHEN $6::text IS NOT NULL AND ($7::boolean OR NULLIF(live_config->>'bridgeUrl','') IS NULL OR bridge_secret_ciphertext IS NULL)
       THEN $2 ELSE bridge_secret_ciphertext END,
     recording_secret_ciphertext=COALESCE($5,recording_secret_ciphertext),media_verified_at=NULL
     WHERE id=$3 AND owner_id=$4 AND deleted_at IS NULL RETURNING ${publicColumns}`, [
     JSON.stringify(v.liveConfig || {}), bridge ? encryptCredential(bridge.secret) : null,
-    id, owner, v.recordingSecret ? encryptCredential(v.recordingSecret) : null, bridge?.url ?? null,
+    id, owner, v.recordingSecret ? encryptCredential(v.recordingSecret) : null, bridge?.url ?? null, Boolean(v.bridge),
   ]);
   return result.rows[0];
 }
@@ -175,8 +181,12 @@ export async function postVoip(request: Request, portal: Portal) {
       let url:string; try { url=vicidialURL(v.serverUrl).href; } catch { return reply({error:"Enter a valid allowed VICIdial server URL"},400); }
       if(!v.id && !v.secret)return reply({error:"API secret is required for a new connection"},400);
       if(!process.env.CREDENTIAL_ENCRYPTION_KEY && !process.env.AUTH_SECRET)return reply({error:"Server credential encryption key is not configured"},503);
-      const bridge = bridgeDefaults();
-      if (!v.id && v.liveConfig?.enabled && !bridge) return reply({ error: "The website audio bridge defaults need server configuration." }, 503);
+      let bridge = bridgeDefaults();
+      if (v.bridge) {
+        try { bridge = bridgeCredentials(v.bridge.url, v.bridge.secret); }
+        catch { return reply({ error: "Enter a valid allowed audio bridge origin URL" }, 400); }
+      }
+      if (!v.id && v.liveConfig?.enabled && !bridge) return reply({ error: "Enter the audio bridge URL and shared secret." }, 503);
       const tx=await client.connect();
       try {
         await tx.query("BEGIN");
@@ -194,12 +204,16 @@ export async function postVoip(request: Request, portal: Portal) {
     if (body.action === "save") {
       const p = connection.safeParse(body); if (!p.success) return reply({ error: p.error.issues[0].message }, 400);
       const v = p.data;
-      const bridge = bridgeDefaults();
+      let bridge = bridgeDefaults();
+      if (v.bridge) {
+        try { bridge = bridgeCredentials(v.bridge.url, v.bridge.secret); }
+        catch { return reply({ error: "Enter a valid allowed audio bridge origin URL" }, 400); }
+      }
       if (v.liveConfig?.enabled) {
         const existing = v.id ? (await client.query('SELECT live_config,bridge_secret_ciphertext FROM voip_connections WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL',[v.id,owner])).rows[0] : null;
         const savedBridge = Boolean(existing?.live_config?.bridgeUrl && existing?.bridge_secret_ciphertext);
-        if (!savedBridge && !bridge) return reply({ error: "The website audio bridge defaults need server configuration." }, 503);
-        const missing = missingVicidialSetup({ ...v.liveConfig, bridgeUrl: savedBridge ? existing.live_config.bridgeUrl : bridge?.url }, true);
+        if (!savedBridge && !bridge) return reply({ error: "Enter the audio bridge URL and shared secret." }, 503);
+        const missing = missingVicidialSetup({ ...v.liveConfig, bridgeUrl: v.bridge ? bridge?.url : savedBridge ? existing.live_config.bridgeUrl : bridge?.url }, true);
         if (missing.length) return reply({ error: `Complete the AI calling connection: ${missing.join(', ')}` }, 400);
       }
       let serverUrl: string;

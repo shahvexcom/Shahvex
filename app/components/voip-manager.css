@@ -108,3 +108,25 @@
 .sv-agent-route-picker { display: grid; gap: 8px; color: #6f543b; font-size: 11px; font-weight: 650; }
 .sv-agent-route-actions { display: flex; justify-content: flex-end; }
 .sv-agent-route-actions .admin-primary { min-height: 44px; }
+
+
+.sv-campaign-script{display:grid;gap:12px;min-width:0}
+.sv-script-editor-tools,.sv-script-results-header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.sv-script-editor-tools a{font-size:.88rem;color:#994514;text-underline-offset:3px}
+.sv-campaign-script-upload,.sv-campaign-script-status,.sv-campaign-script-results{display:grid;gap:8px;padding:12px;border:1px solid #ead6bf;border-radius:10px}
+.sv-campaign-script-upload input,.sv-campaign-script-status progress{width:100%}
+.sv-campaign-script-results{background:#fcf6ed}
+.sv-script-results-header{padding:2px 3px 6px}
+.sv-script-results-header>div{display:grid;gap:3px}
+.sv-script-accordion{min-width:0;border:1px solid #ead6bf;border-radius:10px;background:#fffdf9}
+.sv-script-accordion summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px;padding:0 12px;cursor:pointer;list-style:none;font-weight:650}
+.sv-script-accordion summary::-webkit-details-marker{display:none}
+.sv-script-accordion summary:focus-visible{outline:2px solid #b7551b;outline-offset:2px;border-radius:9px}
+.sv-script-accordion[open] summary{background:#f6ead9;border-radius:9px 9px 0 0}
+.sv-script-chevron{width:8px;height:8px;flex:none;border:solid #9c501f;border-width:0 2px 2px 0;transform:rotate(45deg);margin:0 4px 4px}
+.sv-script-accordion[open] .sv-script-chevron{transform:rotate(225deg);margin:4px 4px 0}
+.sv-script-accordion pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;font:inherit;line-height:1.55;padding:10px 12px;margin:0;color:#543c2b}
+.sv-script-accordion-empty{background:transparent;color:#705b46}
+.sv-script-accordion-empty ul{margin:8px 0;padding-left:30px;font-size:.9rem}
+.sv-campaign-call-controls{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));min-width:0;margin:0;padding:12px;border:1px solid #ead6bf;border-radius:10px}
+.sv-campaign-call-controls legend{padding:0 7px;font-weight:650}

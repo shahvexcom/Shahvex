@@ -3,7 +3,7 @@ const {spawn}=require('node:child_process');const {Readable}=require('node:strea
 /** Small pitch-preserving tempo adjustment; no model, speaker or sample-rate change. */
 function speechTempo(response,tempo=1.1,signal){
  if(tempo===1||!response.ok||!response.body)return response;
- if(!Number.isFinite(tempo)||tempo<1||tempo>1.2)throw Error('Unsupported speech tempo');
+ if(!Number.isFinite(tempo)||tempo<0.5||tempo>2)throw Error('Unsupported speech tempo');
  if(response.headers.get('x-audio-format')!=='pcm_s16le'||response.headers.get('x-sample-rate')!=='24000'||response.headers.get('x-channels')!=='1')return response;
  const child=spawn('/usr/bin/ffmpeg',['-hide_banner','-loglevel','error','-probesize','32','-analyzeduration','0','-f','s16le','-ar','24000','-ac','1','-blocksize','1920','-i','pipe:0','-af',`atempo=${tempo}`,'-f','s16le','-ar','24000','-ac','1','-flush_packets','1','pipe:1'],{stdio:['pipe','pipe','ignore']});
  const input=Readable.fromWeb(response.body);let closed=false,controller;

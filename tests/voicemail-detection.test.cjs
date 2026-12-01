@@ -55,3 +55,10 @@ test('recognizes observed carrier and split mailbox announcements',()=>{
  assert.equal(isVoicemailGreeting('is full and will not receive',['Your call has been forwarded to an automatic voice.','Sorry, the mailbox belonging to','Yvonne.']),true);
  assert.equal(isVoicemailGreeting('Can you press one to speak to an agent?'),false);
 });
+
+test('REC-001119 identifies a Spanish tone prompt across recognition endpoints',()=>{
+ assert.equal(isVoicemailGreeting('Después del tono.', ['Por favor, deje su mensaje.']),true);
+ assert.equal(isVoicemailGreeting('Por favor, deje su mensaje después del tono.'),true);
+ for(const text of ['Cuatro, cinco.', 'No está disponible.', 'Hello.', 'Yes.'])
+  assert.equal(isVoicemailGreeting(text),false);
+});

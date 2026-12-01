@@ -1,5 +1,7 @@
+import { strictCampaign, scriptedOpening, authorizedRule } from "../gateway/strict-campaign.cjs";
+import { dialerReplyProvider } from "../gateway/dialer-reply-provider.cjs";
 import { scenarioAnnouncement } from "../gateway/scenario-policy.cjs";
-import { configuredTransferAnnouncement, requestedTransferAnnouncement, requiresTransferAcceptance, transferConsent } from "../gateway/handoff-intent.cjs";
+import { configuredTransferAnnouncement, requestedTransferAnnouncement, requiresTransferAcceptance, transferConsent, withdrawsHumanRequest } from "../gateway/handoff-intent.cjs";
 import { rememberQuestions } from "../gateway/question-memory.cjs";
 import { scriptQuestionProgress } from "../gateway/reply-integrity.cjs";
 import { FLOW_REVISION, applySalutation, knownSalutation, conversationalPolarity } from "../gateway/conversation-resume.cjs";
@@ -18,7 +20,7 @@ import { verifyBridgeSignature } from "./vicidial-bridge";
 import { vicidialRequest } from "./vicidial";
 import { vicidialLiveConfig } from "./vicidial-config";
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
-import { newTest, sessions, testConfig, type TestConfig } from "./agent-test.ts";
+import { newTest, sessions, vicidialTestConfig, type TestConfig } from "./agent-test.ts";
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
 import { handleTestSession } from "./agent-test-speculative.ts";
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
@@ -87,6 +89,7 @@ const message = z
     completedTurnId:z.string().min(1).max(80).optional(),
     opening: z.boolean().optional(),
     silenceOpening: z.boolean().optional(),
+    unclearSpeech: z.boolean().optional(),
     handoffFailed: z.boolean().optional(),
     interruptedHandoff: z.string().uuid().optional(),
     retryFailedSpeech: z.boolean().optional(),
@@ -97,7 +100,7 @@ const message = z
     recordingSize: z.number().int().min(44).max(1000000044).optional(),
     durationSeconds: z.number().int().min(0).max(86400).optional(),
     endInitiation: z.object({
-      reason: z.enum(["call_answer_detection", "voicemail_detected", "customer_request", "audio_link_timeout", "media_pipeline_failure", "no_speech_timeout", "initial_no_speech_timeout", "no_customer_speech_deadline", "script_duration_limit", "call_duration_limit", "audio_bridge_failure", "no_business_outcome_timeout", "customer_silence_timeout", "abusive_language"]),
+      reason: z.enum(["call_answer_detection", "voicemail_detected", "customer_request", "audio_link_timeout", "media_pipeline_failure", "no_speech_timeout", "initial_no_speech_timeout", "no_customer_speech_deadline", "script_duration_limit", "call_duration_limit", "audio_bridge_failure", "no_business_outcome_timeout", "customer_silence_timeout", "abusive_language", "groq_rate_limit"]),
       decidedAt: z.string().datetime(),
       evidence: z.string().max(100),
       disposition: z.string().regex(/^[A-Z0-9]{1,6}$/).optional(),
@@ -106,6 +109,12 @@ const message = z
   .strict();
 const json = (value: unknown, status = 200) =>
   Response.json(value, { status, headers: { "cache-control": "no-store", "x-shahvex-callback-revision": FLOW_REVISION, "x-shahvex-call-cleanup-revision": "REC444-1" } });
+function campaignSilenceSeconds(snapshot: unknown) {
+  const value = (snapshot as { campaignSettings?: { callControls?: { silenceSeconds?: number } } } | null)
+    ?.campaignSettings?.callControls?.silenceSeconds;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 600 ? value : undefined;
+}
+
 function businessQuestionCount(snapshot: { script?: string; instructions?: string; knowledge?: string }, history: ConversationTurn[] = []) {
   const questions = scriptQuestionProgress(snapshot.script, rememberQuestions(history.map(turn => turn.businessResponse
     ? {...turn, content:turn.businessResponse, conversationOnly:false} : turn)), {
@@ -117,7 +126,7 @@ function businessQuestionCount(snapshot: { script?: string; instructions?: strin
     .map((step: { id: string }) => step.id)).size;
 }
 type QuestionDisposition = { questionId: string; outcome: "unclear" | "unanswered" };
-type ConversationTurn = { businessOutcome?: boolean; questionDispositions?: QuestionDisposition[]; role: "user" | "assistant"; content: string; conversationOnly?: boolean; businessResponse?: string; handoffTurnId?: string; handoffAnnouncement?: string; scenarioHandoff?: "assistance" | "requested" | "repeat"; handoffPlayed?: boolean; handoffFailedTurnId?: string };
+type ConversationTurn = { businessOutcome?: boolean; questionDispositions?: QuestionDisposition[]; role: "user" | "assistant"; content: string; conversationOnly?: boolean; businessResponse?: string; handoffTurnId?: string; handoffAnnouncement?: string; scenarioHandoff?: "assistance" | "requested" | "repeat"; scriptFinalYes?: boolean; handoffPlayed?: boolean; handoffFailedTurnId?: string; strictHandoffRule?: string };
 // Installed VICIdial builds use either callerid or call_id for the same native call code.
 async function stopCallVoice(call: { id: string; voice_session_id?: string }) {
   const sessionId = call.voice_session_id;
@@ -145,23 +154,42 @@ function nativeStatusReader(body: string) {
   return (name: string) => get(name) || (name === "call_id" ? get("callerid") : "");
 }
 
+function callFirstSpeaker(call: { id: string; agent_id: string; script_snapshot?: unknown }) {
+  const snapshot = call.script_snapshot as Partial<TestConfig> | null | undefined;
+  return (dialerReplyProvider(`vici-${call.id}`, call.agent_id, snapshot?.replyProvider) === "groq" && (!strictCampaign(snapshot?.script) || scriptedOpening(strictCampaign(snapshot?.script)))) ||
+    snapshot?.first !== "customer" ? "ai" : "customer";
+}
+
 async function startVoice(callId: string, agentId: string, config: TestConfig) {
   const owner = `vici-${callId}`,
-    voiceConfig = testConfig.parse(config);
+    voiceConfig = vicidialTestConfig.parse(config);
+  const credential = dialerReplyProvider(owner, agentId, voiceConfig.replyProvider) === "groq"
+    ? await (await import("./groq-agent-key")).assignedGroqCredential(agentId)
+    : undefined;
+  const groqKey = credential?.key;
+  if (credential || voiceConfig.voice === "lauren" || voiceConfig.replyProvider === "groq") {
+    const { rows:[row] } = await (await db({ensureSchema:false})).query<{lauren_speed:number}>(
+      `UPDATE agent_calls c SET script_snapshot=c.script_snapshot||jsonb_strip_nulls(jsonb_build_object(
+        'groqCredentialId',$2::text,'laurenSpeed',a.lauren_speed))
+        FROM agents a WHERE c.id=$1 AND a.id=c.agent_id RETURNING a.lauren_speed`,
+      [callId,credential?.id??null],
+    );
+    if (row) voiceConfig.laurenSpeed=row.lauren_speed;
+  }
   if (process.env.SHAHVEX_PC_AI_URL) {
     const response = await pcAiRequest(
       "/tester/start",
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentId, config: voiceConfig,requirePlaybackAck:true }),
+        body: JSON.stringify({ agentId, config: voiceConfig,requirePlaybackAck:true,groqKey }),
       },
       owner,
     );
     if (!response.ok) throw Error("Shared voice engine could not start");
     return String((await response.json()).id);
   }
-  const id=newTest(owner, agentId, voiceConfig);
+  const id=newTest(owner, agentId, voiceConfig, groqKey);
   const session=sessions.get(id);if(session)session.requirePlaybackAck=true;
   return id;
 }
@@ -518,10 +546,12 @@ export async function vicidialCallback(request: Request) {
           return call.voice_session_id
             ? finish({
                 callId: call.id,
-                first: call.script_snapshot?.first === "customer" ? "customer" : "ai",
+                first: callFirstSpeaker(call),
                 status: call.ai_leg_released || call.customer_ended ? "COMPLETED" : call.status,
                 mediaReady: call.status === "ANSWERED",
                 connectedAt: call.answered_at,
+                maxCallDurationSeconds: call.max_call_duration_seconds || 0,
+                silenceSeconds: campaignSilenceSeconds(call.script_snapshot),
                 businessQuestionCount: businessQuestionCount(call.script_snapshot || {}),
               })
             : finish(
@@ -532,12 +562,13 @@ export async function vicidialCallback(request: Request) {
                 409,
               );
         try {
-          const config = testConfig.parse(call.script_snapshot),
+          const config = vicidialTestConfig.parse(call.script_snapshot),
             payload = {
               callId: call.id,
-              first: config.first,
+              first: callFirstSpeaker(call),
               mediaReady: true,
               maxCallDurationSeconds: call.max_call_duration_seconds || 0,
+              silenceSeconds: campaignSilenceSeconds(call.script_snapshot),
               businessQuestionCount: businessQuestionCount(config),
             },
             session = await startVoice(call.id, call.agent_id, config);
@@ -703,9 +734,11 @@ export async function vicidialCallback(request: Request) {
         return call.voice_session_id
           ? json({
               callId: call.id,
-              first: call.script_snapshot?.first === "customer" ? "customer" : "ai",
+              first: callFirstSpeaker(call),
               status: call.ai_leg_released || call.customer_ended ? "COMPLETED" : call.status,
               mediaReady: call.status === "ANSWERED",
+              maxCallDurationSeconds: call.max_call_duration_seconds || 0,
+              silenceSeconds: campaignSilenceSeconds(call.script_snapshot),
             })
           : json(
               {
@@ -749,14 +782,16 @@ export async function vicidialCallback(request: Request) {
             return json({ error: "Assignment is awaiting voice readiness", retryable: true }, 409);
           return json({
             callId: prior.id,
-            first: prior.script_snapshot?.first === "customer" ? "customer" : "ai",
+            first: callFirstSpeaker(prior),
             status,
             mediaReady: status === "ANSWERED",
+            maxCallDurationSeconds: prior.max_call_duration_seconds || 0,
+            silenceSeconds: campaignSilenceSeconds(prior.script_snapshot),
           });
         }
         const a = (
           await tx.query(
-            `SELECT a.id,a.name,a.local_voice_id,a.speaks_first,q.config,q.max_call_duration_seconds,d.id campaign_id,d.external_campaign_id,d.script,b.bpo_id
+            `SELECT a.id,a.name,a.local_voice_id,a.speaks_first,a.reply_provider,q.config,q.max_call_duration_seconds,d.id campaign_id,d.external_campaign_id,d.script,b.bpo_id
         FROM agents a JOIN campaign_agent_assignments x ON x.agent_id=a.id AND x.enabled
         JOIN campaign_definitions d ON d.id=x.campaign_id AND d.connection_id=$2 AND d.owner_id=$3
         JOIN voip_agent_assignments va ON va.agent_id=a.id AND va.connection_id=d.connection_id AND va.owner_id=d.owner_id AND va.campaign_id=d.external_campaign_id
@@ -791,12 +826,13 @@ export async function vicidialCallback(request: Request) {
           )
             throw Error("Workspace calling allowance exhausted");
         }
-        const config = testConfig.parse({
+        const config = vicidialTestConfig.parse({
           ...a.config,
           name: a.name,
           voice: a.local_voice_id,
-          first: a.speaks_first === "customer" ? "customer" : "ai",
+          first: (dialerReplyProvider("vici-admission", a.id, a.reply_provider) === "groq" && (!strictCampaign(a.script) || scriptedOpening(strictCampaign(a.script)))) || a.speaks_first !== "customer" ? "ai" : "customer",
           script: a.script,
+          replyProvider: a.reply_provider === "groq" ? "groq" : "ollama",
         });
         const id = randomUUID();
         await tx.query(
@@ -810,7 +846,7 @@ export async function vicidialCallback(request: Request) {
             line.prefix,
             a.campaign_id,
             a.external_campaign_id,
-            JSON.stringify(config),
+            JSON.stringify({ ...config, campaignSettings: a.config?.campaignSettings }),
             a.max_call_duration_seconds || 0,
           ],
         );
@@ -845,6 +881,7 @@ export async function vicidialCallback(request: Request) {
           first: config.first,
           mediaReady: true,
           maxCallDurationSeconds: a.max_call_duration_seconds || 0,
+          silenceSeconds: campaignSilenceSeconds(a.config),
           businessQuestionCount: businessQuestionCount(config),
         });
       } catch (error) {
@@ -859,9 +896,11 @@ export async function vicidialCallback(request: Request) {
         return call.voice_session_id
           ? json({
               callId: call.id,
-              first: call.script_snapshot?.first === "customer" ? "customer" : "ai",
+              first: callFirstSpeaker(call),
               status: call.ai_leg_released || call.customer_ended ? "COMPLETED" : call.status,
               mediaReady: call.status === "ANSWERED",
+              maxCallDurationSeconds: call.max_call_duration_seconds || 0,
+              silenceSeconds: campaignSilenceSeconds(call.script_snapshot),
             })
           : json(
               {
@@ -936,7 +975,7 @@ export async function vicidialCallback(request: Request) {
         ]);
         const duplicate = (
           await tx.query(
-            "SELECT id,script_snapshot,status,voice_session_id,ai_leg_released,customer_ended FROM agent_calls WHERE voip_connection_id=$1 AND vicidial_call_id=$2",
+            "SELECT id,agent_id,script_snapshot,status,voice_session_id,ai_leg_released,customer_ended,max_call_duration_seconds FROM agent_calls WHERE voip_connection_id=$1 AND vicidial_call_id=$2",
             [c.id, v.externalCallId],
           )
         ).rows[0];
@@ -947,16 +986,18 @@ export async function vicidialCallback(request: Request) {
             return json({ error: "Assignment is awaiting voice readiness", retryable: true }, 409);
           return json({
             callId: duplicate.id,
-            first: duplicate.script_snapshot?.first === "customer" ? "customer" : "ai",
+            first: callFirstSpeaker(duplicate),
             status,
             mediaReady: status === "ANSWERED",
+            maxCallDurationSeconds: duplicate.max_call_duration_seconds || 0,
+            silenceSeconds: campaignSilenceSeconds(duplicate.script_snapshot),
           });
         }
         let a;
         const excluded: string[] = [];
         while (excluded.length <= 1000) {
           const available = await tx.query(
-            `SELECT q.*,a.speaks_first,a.daily_call_limit,b.bpo_id,rs.last_assigned_at FROM vicidial_pool_agents q JOIN agents a ON a.id=q.agent_id
+            `SELECT q.*,a.speaks_first,a.reply_provider,a.daily_call_limit,b.bpo_id,rs.last_assigned_at FROM vicidial_pool_agents q JOIN agents a ON a.id=q.agent_id
         LEFT JOIN bpo_created_agents b ON b.agent_id=a.id
         JOIN ai_agent_runtime_states rs ON rs.agent_id=a.id AND rs.state='READY' AND rs.call_id IS NULL
         JOIN vicidial_pools p ON p.id=q.pool_id
@@ -1015,9 +1056,10 @@ export async function vicidialCallback(request: Request) {
           )
             throw Error("Workspace calling allowance exhausted");
         }
-        const config = testConfig.parse({
+        const config = vicidialTestConfig.parse({
           ...a.config,
-          first: a.speaks_first === "customer" ? "customer" : "ai",
+          replyProvider: a.reply_provider === "groq" ? "groq" : "ollama",
+          first: (dialerReplyProvider("vici-admission", a.agent_id, a.reply_provider) === "groq" && (!strictCampaign(a.config?.script) || scriptedOpening(strictCampaign(a.config?.script)))) || a.speaks_first !== "customer" ? "ai" : "customer",
         });
         const id = randomUUID();
         await tx.query(
@@ -1031,7 +1073,7 @@ export async function vicidialCallback(request: Request) {
             get("lead_id"),
             v.agentUser,
             number,
-            JSON.stringify(config),
+            JSON.stringify({ ...config, campaignSettings: a.config?.campaignSettings }),
             a.dialing_source,
             a.max_call_duration_seconds,
           ],
@@ -1100,6 +1142,7 @@ export async function vicidialCallback(request: Request) {
           first: config.first,
           mediaReady: true,
           maxCallDurationSeconds: a.max_call_duration_seconds,
+          silenceSeconds: campaignSilenceSeconds(a.config),
           businessQuestionCount: businessQuestionCount(config),
         });
       } catch (error) {
@@ -1145,7 +1188,7 @@ export async function vicidialCallback(request: Request) {
          AND NOT customer_ended AND NOT ai_leg_released AND status IN ('INITIATED','RINGING','ANSWERED')
          AND COALESCE(transfer_status,'') NOT IN ('PREPARING','SUBMITTED','UNCERTAIN','ANSWERED')`,
         [call.id, JSON.stringify({ ...v.endInitiation, source: "audio_bridge" }),
-          scriptDeadline || silenceDeadline || answerDetection || ["customer_silence_timeout","abusive_language","call_duration_limit"].includes(v.endInitiation.reason)],
+          scriptDeadline || silenceDeadline || answerDetection || ["customer_silence_timeout","abusive_language","call_duration_limit","groq_rate_limit"].includes(v.endInitiation.reason)],
       );
       if (answerDetection) {
         if (!initiation.rowCount && (call.end_initiation?.reason !== "call_answer_detection" ||
@@ -1280,7 +1323,7 @@ export async function vicidialCallback(request: Request) {
     }
     if (v.action === "hangup") {
       const reconcilesBridgeFailure = scriptDeadline || silenceDeadline || answerDetection || v.endInitiation?.reason === "audio_bridge_failure" ||
-        ["no_business_outcome_timeout","customer_silence_timeout","abusive_language"].includes(v.endInitiation?.reason || "");
+        ["no_business_outcome_timeout","customer_silence_timeout","abusive_language","groq_rate_limit"].includes(v.endInitiation?.reason || "");
       const confirmEnded = async () => {
         const released = await releaseConfirmedAgent(call.id);
         return json(reconcilesBridgeFailure && !released
@@ -1323,11 +1366,19 @@ export async function vicidialCallback(request: Request) {
           return json({transferFailed:true});
         const script = call.script_snapshot?.script || "";
         const rules = call.script_snapshot?.campaignSettings?.transferConditions || "";
-        const accepted = transferConsent(history.slice(0,-1));
+        const accepted = transferConsent(history.slice(0,-1)) ||
+          (last.scriptFinalYes === true && dialerReplyProvider(`vici-${call.id}`,call.agent_id,call.script_snapshot?.replyProvider) === "groq" &&
+            history.at(-2)?.role === "user" && Boolean(history.at(-2)?.businessResponse));
         const scenarioHandoff = last.scenarioHandoff;
         const expectedAnnouncement = scenarioHandoff ? scenarioAnnouncement(script,scenarioHandoff) :
           accepted ? requestedTransferAnnouncement(script) : configuredTransferAnnouncement(script);
-        if (!expectedAnnouncement || (last.handoffAnnouncement || last.content) !== applySalutation(expectedAnnouncement, knownSalutation(history)) ||
+        const structured = last.strictHandoffRule && dialerReplyProvider(`vici-${call.id}`,call.agent_id,call.script_snapshot?.replyProvider) === "groq"
+          ? strictCampaign(script) : undefined;
+        if (structured) {
+          const latest = history.slice(0,-1).findLast(turn => turn.role === "user");
+          if (!authorizedRule(structured,"transfer",last.strictHandoffRule) || (latest && withdrawsHumanRequest(latest.content)))
+            return json({transferFailed:true});
+        } else if (!expectedAnnouncement || (last.handoffAnnouncement || last.content) !== applySalutation(expectedAnnouncement, knownSalutation(history)) ||
             (requiresTransferAcceptance(script + "\n" + rules) && !accepted && !scenarioHandoff))
           return json({transferFailed:true});
         if (!last.handoffPlayed) {
@@ -1411,6 +1462,7 @@ export async function vicidialCallback(request: Request) {
               text: v.text || "",
               opening: v.opening === true,
               silenceOpening: v.silenceOpening === true,
+              ...(v.unclearSpeech ? {unclearSpeech:true} : {}),
               ...(v.interruptedHandoff ? {interruptedHandoff:v.interruptedHandoff} : {}),
               ...(v.handoffFailed === true && Boolean(call.conversation_history?.at(-1)?.handoffFailedTurnId) ? {handoffFailed:true} : {}),
               ...(v.completedTurnId?{completedTurnId:v.completedTurnId}:{}),
@@ -1503,8 +1555,11 @@ export async function vicidialCallback(request: Request) {
         questionDispositions: QuestionDisposition[] = [],
         done = false,
         handoffAnnouncement: string | undefined,
+        strictHandoffRule: string | undefined,
+        scriptFinalYes = false,
         scenarioHandoff: ConversationTurn["scenarioHandoff"],
         suppressionWrite: Promise<unknown> | undefined;
+      const usageSamples: unknown[] = [];
       const decoder = new TextDecoder();
       const history: ConversationTurn[] = Array.isArray(
         call.conversation_history,
@@ -1514,6 +1569,8 @@ export async function vicidialCallback(request: Request) {
       const consume = (line: string) => {
         if (!line.trim()) return;
         const e = JSON.parse(line);
+        if (e.type === "groq-usage" && e.turnId === v.eventId && Array.isArray(e.samples))
+          usageSamples.push(...e.samples.slice(0, 20 - usageSamples.length));
         if (e.type === "user") {user = e.text;userConversationOnly=e.conversationOnly===true;}
         if (e.type === "business-outcome") businessOutcome = true;
         if (e.type === "question-disposition" && typeof e.questionId === "string" &&
@@ -1531,6 +1588,8 @@ export async function vicidialCallback(request: Request) {
         if (e.type === "delta") answer += e.text;
         if (e.type === "handoff-announcement" && e.turnId === v.eventId && typeof e.announcement === "string") {
           handoffAnnouncement = e.announcement;
+          if (typeof e.strictRule === "string") strictHandoffRule = e.strictRule;
+          scriptFinalYes = e.scriptFinalYes === true && dialerReplyProvider(`vici-${call.id}`,call.agent_id,call.script_snapshot?.replyProvider) === "groq";
           if (e.scenarioHandoff === "assistance" || e.scenarioHandoff === "requested" || e.scenarioHandoff === "repeat")
             scenarioHandoff = e.scenarioHandoff;
           if (answer && !/\s$/.test(answer)) answer += " ";
@@ -1604,8 +1663,36 @@ export async function vicidialCallback(request: Request) {
           } finally {
             await suppressionWrite;
             await progressWrite;
+            if (usageSamples.length) {
+              const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+              const limit = (value: unknown) => typeof value === "string" && /^[0-9hms.]{1,30}$/.test(value) ? value : null;
+              const rows = usageSamples.map((sample,index) => {
+                const entry = (sample && typeof sample === "object" ? sample : {}) as Record<string,unknown>;
+                return {ordinal:index,status:count(entry.status),prompt:count(entry.prompt),completion:count(entry.completion),
+                  total:count(entry.total),cached:count(entry.cached),token_limit:count(entry.tokenLimit),request_limit:count(entry.requestLimit),tokens:count(entry.remainingTokens),requests:count(entry.remainingRequests),
+                  reset_tokens:limit(entry.resetTokens),reset_requests:limit(entry.resetRequests)};
+              });
+              try {
+                const usageWrite = {
+                  text:`INSERT INTO groq_call_usage(call_id,event_id,ordinal,http_status,prompt_tokens,completion_tokens,total_tokens,remaining_tokens,remaining_requests,reset_tokens,reset_requests,credential_id,cached_tokens,token_limit,request_limit)
+                    SELECT $1,$2,ordinal,status,prompt,completion,total,tokens,requests,reset_tokens,reset_requests,$4,cached,token_limit,request_limit
+                    FROM jsonb_to_recordset($3::jsonb) AS u(ordinal int,status int,prompt bigint,completion bigint,total bigint,tokens bigint,requests bigint,reset_tokens text,reset_requests text,cached bigint,token_limit bigint,request_limit bigint)
+                    ON CONFLICT DO NOTHING`,
+                  values:[call.id,v.eventId,JSON.stringify(rows),call.script_snapshot?.groqCredentialId??null],
+                  query_timeout:1500,
+                };
+                await pool.query(usageWrite);
+              } catch(error) {
+                console.warn("[Shahvex Groq usage write failed]", {name:error instanceof Error?error.name:"Unknown"});
+              }
+            }
             if (user) history.push({ role: "user", content: user,...(userConversationOnly?{conversationOnly:true}:{}),...(businessResponse?{businessResponse}:{}) });
-            if (answer) history.push({ role: "assistant", content: answer, ...(done && handoffAnnouncement && answer.endsWith(handoffAnnouncement) ? {handoffTurnId:v.eventId,handoffAnnouncement,...(scenarioHandoff?{scenarioHandoff}:{})} : {}) });
+            const handedOff = done && (Boolean(handoffAnnouncement) || Boolean(strictHandoffRule)) &&
+              handoffAnnouncement !== undefined && answer.endsWith(handoffAnnouncement);
+            if (answer || handedOff) history.push({ role: "assistant", content: answer, ...(handedOff ? {
+              handoffTurnId:v.eventId,handoffAnnouncement,...(scenarioHandoff?{scenarioHandoff}:{}),...(scriptFinalYes?{scriptFinalYes:true}:{}),
+              ...(strictHandoffRule?{strictHandoffRule}:{})
+            } : {}) });
             const last = history.at(-1);
             if (last && (businessOutcome || questionDispositions.length)) {
               history[history.length - 1] = {...last,
@@ -1787,6 +1874,8 @@ export async function vicidialCallback(request: Request) {
                   call.id,
                   history,
                   JSON.stringify(call.script_snapshot),
+                  dialerReplyProvider(`vici-${call.id}`, call.agent_id, snapshot.replyProvider),
+                  call.agent_id,
                 );
         // Requested human access must not wait for slow lead synchronization. The
         // durable sync job and saved partial answers remain independent of handoff.

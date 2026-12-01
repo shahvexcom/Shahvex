@@ -27,7 +27,7 @@ const agentFields = z.object({
   conversation_style: z.enum(conversationStyles).optional(),
   speaks_first: z.enum(["ai","customer"]).optional(),
   language: z.literal("English").optional(),
-  avatar_url: z.string().url().max(500).or(z.literal("")).or(z.string().regex(/^\/avatars\/agents\/[a-z0-9-]+\.svg$/)),
+  avatar_url: z.string().url().max(500).or(z.literal("")).or(z.string().regex(/^\/avatars\/agents\/(?:[a-z0-9-]+\.svg|qaiser\/20(?:0[1-9]|10)\.webp)$/)),
   status: z.enum(["PENDING", "APPROVED", "REJECTED", "SUSPENDED"]),
   call_limit_minutes: z.number().int().min(0).max(100000),
   daily_call_limit: z.number().int().min(1).max(100000),

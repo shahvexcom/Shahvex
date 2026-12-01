@@ -1051,3 +1051,42 @@ test("structured model output is rejected before synthesis", async () => {
   );
   assert.equal(syntheses, 0);
 });
+
+test("Groq Lauren removes only long leading quiet PCM and preserves pre-roll and the complete voiced tail", async () => {
+  const makeFrame = (amplitude) => {
+    const frame = Buffer.alloc(960);
+    for (let i = 0; i < frame.length; i += 2) frame.writeInt16LE(amplitude, i);
+    return frame;
+  };
+  const silence = Array.from({ length: 55 }, () => makeFrame(4));
+  // Mark the last 100 ms of low-energy audio to verify that it is retained.
+  const preRoll = silence.slice(-5).map((_, i) => makeFrame(10 + i));
+  silence.splice(-5, 5, ...preRoll);
+  const speaking = [makeFrame(2100), makeFrame(3800), makeFrame(120), makeFrame(390)];
+  const output = [];
+  const timings = [];
+  await streamAgentReply({
+    messages: [], fixedSpeech: "Sunlight generates electric current.", voice: "lauren",
+    cacheRevision: "fixture", pcmFrameBytes: 960, signal: AbortSignal.timeout(3000),
+    onText() {}, timing: async stage => timings.push(stage),
+    send: async event => { if (event.type === "pcm") output.push(Buffer.from(event.data, "base64")); },
+    engine: async () => new Response(Buffer.concat([...silence, ...speaking]), { headers: pcmHeaders }),
+  });
+  assert.deepEqual(output, [...preRoll, ...speaking]);
+  assert.ok(timings.indexOf("first-audible-pcm") > timings.indexOf("first-pcm-received"));
+});
+
+test("Lauren can render an answer and follow-up question in one synthesis request", async () => {
+  const speech = "Yes, the consultation is free. What time works for you?";
+  const requests = [];
+  await streamAgentReply({
+    messages: [], fixedSpeech: speech, voice: "lauren", continuousFixedSpeech: true,
+    signal: AbortSignal.timeout(3000), onText: (text) => assert.equal(text, speech),
+    timing: async () => {}, send: async () => {},
+    engine: async (_port, _path, init) => {
+      requests.push(JSON.parse(init.body).text);
+      return new Response(new Uint8Array(1920).fill(12), { headers: pcmHeaders });
+    },
+  });
+  assert.deepEqual(requests, [speech]);
+});

@@ -6,15 +6,19 @@ import { randomUUID,createHash } from "node:crypto";
 import { z } from "zod";
 import { db } from "./database";
 import { principal,controllerAgentSQL } from "./voip-controller";
-import { campaignSettings,parseVicidialTable } from "./campaign-config";
-import { decryptCredential } from "./credential-crypto";
+import { campaignSettings,campaignCallControls,parseVicidialTable,CAMPAIGN_SCRIPT_MAX_LENGTH,CAMPAIGN_AI_EXTRACTION_MAX_LENGTH,ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH,readCampaignSections } from "./campaign-config";
+import { decryptCredential, encryptCredential } from "./credential-crypto";
 import { vicidialRequest } from "./vicidial";
 
 type Portal='admin'|'bpo';
 const reply=(v:unknown,status=200)=>Response.json(v,{status,headers:{'cache-control':'no-store'}});
 const uuid=z.string().uuid();
 const category=z.object({action:z.literal('save-category'),id:uuid.optional(),name:z.string().trim().min(1).max(80),description:z.string().max(3000).default('')});
-const definition=z.object({action:z.literal('save-campaign'),id:uuid.optional(),name:z.string().trim().min(1).max(100),categoryId:uuid.nullable().default(null),connectionId:uuid,externalId:z.string().regex(/^[\w-]{2,80}$/),enabled:z.boolean(),script:z.string().trim().min(1).max(16000),transferInGroup:z.string().regex(/^[\w-]{0,80}$/).default(''),settings:campaignSettings.optional(),agentIds:z.array(z.string().min(1).max(100)).max(1000).optional()});
+const campaignScript=z.string().trim().min(1).max(CAMPAIGN_SCRIPT_MAX_LENGTH);
+const preparedScript=z.object({owner:z.string(),hash:z.string(),expires:z.number(),settings:campaignSettings}).strict();
+const scriptError=`Enter a campaign script between 1 and ${CAMPAIGN_SCRIPT_MAX_LENGTH.toLocaleString('en-US')} characters.`;
+const scriptHash=(script:string)=>createHash('sha256').update(script).digest('hex');
+const definition=z.object({action:z.literal('save-campaign'),id:uuid.optional(),name:z.string().trim().min(1).max(100),categoryId:uuid.nullable().default(null),connectionId:uuid,externalId:z.string().regex(/^[\w-]{2,80}$/),enabled:z.boolean(),script:campaignScript,extractionToken:z.string().max(350_000).optional(),transferInGroup:z.string().regex(/^[\w-]{0,80}$/).default(''),settings:campaignSettings.optional(),callControls:campaignCallControls.optional(),agentIds:z.array(z.string().min(1).max(100)).max(1000).optional()});
 const assignments=z.object({action:z.enum(['assign','unassign']),campaignId:uuid,agentIds:z.array(z.string().min(1).max(100)).min(1).max(1000)});
 const control=z.object({action:z.enum(['validate','start','pause','stop']),campaignId:uuid});
 const sync=z.object({action:z.enum(['sync-campaigns','disconnect']),connectionId:uuid});
@@ -51,8 +55,37 @@ export async function getCampaigns(_request:Request,portal:Portal){
 export async function postCampaigns(request:Request,portal:Portal){
  const owner=await principal(portal);if(!owner)return reply({error:'Campaign management is not authorized'},403);
  if(!isSameRequestOrigin(request))return reply({error:'Same-origin request required'},403);
- const raw=await request.text();if(raw.length>200000)return reply({error:'Request too large'},413);
- const value=JSON.parse(raw),pool=await db();
+ if(request.headers.get('content-type')?.startsWith('multipart/form-data')){
+  const {readCampaignScriptFile,CAMPAIGN_FILE_MAX_BYTES}=await import('./campaign-script-upload');
+  if(Number(request.headers.get('content-length'))>CAMPAIGN_FILE_MAX_BYTES+16384)return reply({error:'Choose a file up to 4 MB.'},413);
+  try{
+   const file=(await request.formData()).get('scriptFile');
+   if(!(file instanceof File))return reply({error:'Choose a campaign script file.'},400);
+   return reply({script:await readCampaignScriptFile(file)});
+  }catch(error){
+   const message=error instanceof Error?error.message:'';
+   return reply({error:/^(Choose|No readable|The extracted script)/.test(message)?message:'The file could not be read. Check the file or paste the script text.'},400);
+  }
+ }
+ const raw=await request.text();if(Buffer.byteLength(raw)>3_900_000)return reply({error:'Request too large'},413);
+ let value;
+ try{value=JSON.parse(raw);}catch{return reply({error:'Invalid request'},400);}
+ if(!value||typeof value!=='object')return reply({error:'Invalid request'},400);
+ if(value.action==='prepare-script'){
+  const parsed=campaignScript.safeParse(value.script);
+  if(!parsed.success)return reply({error:scriptError},400);
+  try{
+   const settings=await extractCampaignScript(owner,parsed.data,request.signal);
+   const extractionToken=parsed.data.length<=CAMPAIGN_AI_EXTRACTION_MAX_LENGTH&&!readCampaignSections(parsed.data)
+    ? encryptCredential(JSON.stringify({owner,hash:scriptHash(parsed.data),expires:Date.now()+3_600_000,settings}))
+    : undefined;
+   return reply({settings,extractionToken});
+  }catch(error){
+   console.error('Campaign script preview failed',{name:error instanceof Error?error.name:'Unknown'});
+   return reply({error:'Script extraction could not finish. Your draft is still in the editor.'},503);
+  }
+ }
+ const pool=await db();
  if(value.action==='delete-category'&&uuid.safeParse(value.id).success){
   const tx=await pool.connect();try{await tx.query('BEGIN');
    const owned=await tx.query('SELECT id FROM campaign_categories WHERE id=$1 AND owner_id=$2 FOR UPDATE',[value.id,owner]);if(!owned.rows.length){await tx.query('ROLLBACK');return reply({error:'Category not found'},404);}
@@ -85,19 +118,57 @@ export async function postCampaigns(request:Request,portal:Portal){
  const cat=category.safeParse(value);
  if(cat.success){const v=cat.data;const result=v.id?await pool.query('UPDATE campaign_categories SET name=$1,description=$2,updated_at=NOW() WHERE id=$3 AND owner_id=$4 RETURNING id',[v.name,v.description,v.id,owner]):await pool.query('INSERT INTO campaign_categories(id,owner_id,name,description) VALUES($1,$2,$3,$4) RETURNING id',[randomUUID(),owner,v.name,v.description]);return result.rows[0]?reply({saved:true,id:result.rows[0].id}):reply({error:'Category not found'},404);}
  const save=definition.safeParse(value);
- if(save.success){const v=save.data;const connection=(await pool.query('SELECT id FROM voip_connections WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL',[v.connectionId,owner])).rows[0];if(!connection)return reply({error:'Owned connection required'},404);
+ if(value.action==='save-campaign'&&!save.success){
+  const issue=save.error.issues[0];
+  return reply({error:issue.path[0]==='script'?scriptError:`Check the campaign setting ${String(issue.path[0]||'form')} and try again.`},400);
+ }
+ if(save.success){const v=save.data;
+  if(v.enabled&&v.script.length>ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH)return reply({error:`Disable the campaign to save scripts longer than ${ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH.toLocaleString("en-US")} characters as drafts.`},400);
+  const connection=(await pool.query('SELECT id FROM voip_connections WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL',[v.connectionId,owner])).rows[0];if(!connection)return reply({error:'Owned connection required'},404);
   if(v.categoryId&&!(await pool.query('SELECT id FROM campaign_categories WHERE id=$1 AND owner_id=$2',[v.categoryId,owner])).rows.length)return reply({error:'Category not found'},404);
   const previous=v.id?(await pool.query('SELECT * FROM campaign_definitions WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL',[v.id,owner])).rows[0]:null;
   if(v.id&&!previous)return reply({error:'Campaign not found'},404);
-  const extractionHash=createHash('sha256').update(v.script).digest('hex');
-  const extracted=previous?.script===v.script&&previous.script_extraction_hash===extractionHash?campaignSettings.parse(previous.settings):await extractCampaignScript(owner,v.script);
-  const settings={...extracted,leadFieldMap:previous?.settings?.leadFieldMap||{},commentLimit:previous?.settings?.commentLimit||255};
-  if(v.id){const existing=(await pool.query('SELECT * FROM campaign_definitions WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL',[v.id,owner])).rows[0];if(!existing)return reply({error:'Campaign not found'},404);
-   // Disable only remote intake; active calls retain their immutable snapshots.
-   const members=await pool.query('SELECT agent_id FROM campaign_agent_assignments WHERE campaign_id=$1',[v.id]);for(const a of members.rows)await (await import('./vicidial-live')).stopVicidialAgent(a.agent_id);
-   await pool.query(`UPDATE campaign_definitions SET name=$1,category_id=$2,connection_id=$3,external_campaign_id=$4::varchar(80),enabled=$5,script=$6,settings=$7::jsonb,transfer_in_group=$8,script_extraction_hash=$11,validated_at=CASE WHEN connection_id=$3 AND external_campaign_id=$4::varchar(80) THEN validated_at ELSE NULL END,updated_at=NOW() WHERE id=$9 AND owner_id=$10`,[v.name,v.categoryId,v.connectionId,v.externalId,v.enabled,v.script,JSON.stringify(settings),v.transferInGroup,v.id,owner,extractionHash]);
-   await pool.query("UPDATE voip_agent_assignments SET connection_id=$1,campaign_id=$2,updated_at=NOW() WHERE agent_id IN (SELECT agent_id FROM campaign_agent_assignments WHERE campaign_id=$3) AND owner_id=$4",[v.connectionId,v.externalId,v.id,owner]);
-   return reply({saved:true,id:v.id,message:'Campaign saved. Active conversations keep their existing script; intake resumes through reconciliation.'});
+  const extractionHash=scriptHash(v.script);
+  let extracted;
+  if(v.extractionToken){
+   try{
+    const preview=preparedScript.parse(JSON.parse(decryptCredential(v.extractionToken)));
+    if(preview.owner!==owner||preview.hash!==extractionHash||preview.expires<Date.now())throw Error('Stale extraction');
+    extracted=preview.settings;
+   }catch{return reply({error:'The script preview has expired or changed. Extract the script again before saving.'},409);}
+  }
+  try {
+   extracted??=previous?.script===v.script&&previous.script_extraction_hash===extractionHash&&(!readCampaignSections(v.script)||previous.settings?.scriptSections)
+    ? campaignSettings.parse(previous.settings)
+    : await extractCampaignScript(owner,v.script,request.signal);
+  } catch(error) {
+   console.error('Campaign script extraction failed',{name:error instanceof Error?error.name:'Unknown'});
+   return reply({error:'The AI service could not extract the campaign script. Your draft is still in the editor. Try saving again when the AI service is ready.'},503);
+  }
+  const settings={...extracted,callControls:v.callControls??previous?.settings?.callControls,leadFieldMap:previous?.settings?.leadFieldMap||{},commentLimit:previous?.settings?.commentLimit||255};
+  if(v.id){
+   const members=await pool.query(`SELECT q.agent_id FROM campaign_agent_assignments x
+    JOIN vicidial_pool_agents q ON q.agent_id=x.agent_id WHERE x.campaign_id=$1 AND x.owner_id=$2`,[v.id,owner]);
+   let nativePending=false;
+   if(members.rows.length){
+    const {stopVicidialAgent}=await import('./vicidial-live');
+    for(const member of members.rows){
+     if(!await stopVicidialAgent(member.agent_id,{allowUnverifiedNativeStop:true}))nativePending=true;
+    }
+   }
+   const tx=await pool.connect();
+   try{
+    await tx.query('BEGIN');
+    const updated=await tx.query(`UPDATE campaign_definitions SET name=$1,category_id=$2,connection_id=$3,external_campaign_id=$4::varchar(80),enabled=$5,script=$6,settings=$7::jsonb,transfer_in_group=$8,script_extraction_hash=$11,validated_at=CASE WHEN connection_id=$3 AND external_campaign_id=$4::varchar(80) THEN validated_at ELSE NULL END,updated_at=NOW() WHERE id=$9 AND owner_id=$10 AND deleted_at IS NULL AND connection_id=$12 AND external_campaign_id=$13 AND script_extraction_hash=$14 RETURNING id`,[v.name,v.categoryId,v.connectionId,v.externalId,v.enabled,v.script,JSON.stringify(settings),v.transferInGroup,v.id,owner,extractionHash,previous.connection_id,previous.external_campaign_id,previous.script_extraction_hash]);
+    if(!updated.rowCount){await tx.query('ROLLBACK');return reply({error:'Campaign changed while you were saving. Reopen it and try again.'},409);}
+    if(previous.connection_id!==v.connectionId||previous.external_campaign_id!==v.externalId){
+     await tx.query("UPDATE voip_agent_assignments SET connection_id=$1,campaign_id=$2,updated_at=NOW() WHERE agent_id IN (SELECT agent_id FROM campaign_agent_assignments WHERE campaign_id=$3) AND owner_id=$4",[v.connectionId,v.externalId,v.id,owner]);
+    }
+    await tx.query('COMMIT');
+   }catch(error){await tx.query('ROLLBACK');throw error;}finally{tx.release();}
+   return nativePending
+    ? reply({saved:true,id:v.id,message:'Campaign script saved. VICIdial intake shutdown needs verification.'},207)
+    : reply({saved:true,id:v.id,message:'Campaign saved. Active conversations keep their existing script; intake resumes through reconciliation.'});
   }
   const ids=[...new Set(v.agentIds||[])];
   if(ids.length){const allowed=await pool.query(`SELECT a.id FROM agents a WHERE a.id=ANY($1::text[]) AND a.role='AGENT' AND ${portal==='admin'?controllerAgentSQL:'EXISTS(SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=a.id AND b.bpo_id=$2)'}`,portal==='admin'?[ids]:[ids,owner]);if(allowed.rows.length!==ids.length)return reply({error:'Only accessible agents may be assigned'},403);}

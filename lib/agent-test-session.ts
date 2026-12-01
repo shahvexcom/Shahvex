@@ -1,3 +1,8 @@
+import { liveLaurenSpeed, laurenPlayback, liveScriptPlayback } from "../gateway/lauren-playback.cjs";
+import { configuredAgeRange, statedAge, asksAutomation, campaignFaqs, campaignFaqReply, rebatePolarity, qualificationRepair, preparedReplies } from "../gateway/dialer-qualification.cjs";
+import { dialerScriptRevision } from "../gateway/dialer-reply-provider.cjs";
+import { strictCampaign, splitAnswerAndQuestion, scriptedOpening, scriptedPitch, scriptedPurposeReply, scriptedSilencePrompt, scriptedFaqContinuation, scriptedQuestionAdvance, scriptedAgeDecision, isScriptedAgeQuestion, scriptedClarification, scriptedDeadline, strictMessages, parseStrictReply, replyFormat, wellbeingAcknowledgment } from "../gateway/strict-campaign.cjs";
+import { groqReply, groqStructuredReply } from "../gateway/groq-reply.cjs";
 import { repeatIntent, scenarioDecision, scenarioAnnouncement } from "../gateway/scenario-policy.cjs";
 import { healthSideTopic, personalSideReply, medicalFallback, isGeneralHealthQuestion, GENERAL_HEALTH_RULES } from "../gateway/health-side-topic.cjs";
 import { canonicalQuestion, answersAffirmatively, suppliedParts, memoryQuestionKey, missingQuestion } from "../gateway/question-memory.cjs";
@@ -10,7 +15,7 @@ import { isVoicemailGreeting } from "../gateway/voicemail-detection.cjs";
 import { audioCheckReply, hearingRecoveryIntent, asksToWait, interruptionKind, isGreetingOnly, isPresenceCheck } from "../gateway/conversation-flow.cjs";
 import { configuredTransferAnnouncement, requestedTransferAnnouncement, configuredTransferOffer, requiresTransferAcceptance, withdrawsHumanRequest, handoffWaiting, transferConsent, isTransferOffer, affirmativeTransferConsent, customerRequestsHuman, handoffExplanationReply, routineHandoffOffer, handoffDeclineReply } from "../gateway/handoff-intent.cjs";
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
-import { contextualQuestionReply, transferAcknowledgment, briefAgentOpening, rephrasedAgentOpening, voiceIdentity, configuredRepresentativeReply, asksCompanyLocation } from './agent-context-answer.ts';
+import { contextualQuestionReply, transferAcknowledgment, briefAgentOpening, dialerIntroduction, rephrasedAgentOpening, voiceIdentity, configuredRepresentativeReply, asksCompanyLocation } from './agent-context-answer.ts';
 import { expressionCapabilityReply } from '../gateway/voice-emotion.cjs';
 import { conductDecision, declinesHangup } from "../gateway/customer-conduct.cjs";
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
@@ -25,7 +30,7 @@ import {
   directConversationReply,
   isInitialGreetingReply,
   questionToRepeat,
-  engine,
+  engine as localEngine,
   sessions,
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
 } from "./agent-test.ts";
@@ -48,6 +53,15 @@ export async function handleTestSession(
     const session = isolated || sessions.get(id);
     if (!session || session.owner !== owner)
       return json({ error: "Test session expired. Start again." }, 404);
+    const groqUsage: object[] = [];
+    const recordGroqUsage = (sample: object) => { groqUsage.push(sample); };
+    const engine: typeof localEngine = session.replyProvider === "groq"
+      ? async (port, path, init = {}) => {
+          if (port !== 11434 || path !== "/api/chat") return localEngine(port, path, init);
+          const { messages } = JSON.parse(String(init.body));
+          return groqReply(messages, init.signal || new AbortController().signal, session.groqKey, owner.startsWith("vici-console-"), recordGroqUsage);
+        }
+      : localEngine;
     session.lastSeen = Date.now();
     if (action === "ping") return json({ active: true });
     if (session.transferAnnouncementTurn && action === "interrupt")
@@ -61,6 +75,8 @@ export async function handleTestSession(
       if (wav.durationMs > 21000 || (!telephony && !wav.speech))
         return json({text:"",kind:"ignore"});
       let confidence: number | undefined;
+      let parakeetMs = 0;
+      let recognitionFailures = 0;
       const text = await recognizeSpeechWav(bytes, async (audio) => {
         const form = new FormData();
         form.append("audio", audio, "speech.wav");
@@ -69,14 +85,19 @@ export async function handleTestSession(
           body: form,
           signal: AbortSignal.any([request.signal, AbortSignal.timeout(3000)]),
         });
+        if (telephony && response.status >= 500 && recognitionFailures++ === 0) {
+          await response.body?.cancel();
+          return "";
+        }
         if (!response.ok) throw Error("Speech recognition unavailable");
         const result = await response.json();
+        if (Number.isFinite(result.stt_seconds)) parakeetMs += Math.round(result.stt_seconds * 1000);
         confidence = typeof result.confidence === "number" && Number.isFinite(result.confidence)
           ? result.confidence
           : undefined;
         return String(result.text || "");
       });
-      return json({text,confidence,kind:interruptionKind(text),voicemail:isVoicemailGreeting(text),completion:text.trim()?"complete":"empty"});
+      return json({text,confidence,parakeetMs,kind:interruptionKind(text),voicemail:isVoicemailGreeting(text),completion:text.trim()?"complete":"empty"});
     }
     const acknowledgePlayback = (turnId: unknown) => {
       const pending = session.pendingPlayback;
@@ -200,7 +221,7 @@ export async function handleTestSession(
     const cancel = () => abort.abort();
     request.signal.addEventListener("abort", cancel, { once: true });
     if (request.signal.aborted) abort.abort();
-    const deadline = setTimeout(() => abort.abort(), 110000);
+    const deadline = setTimeout(() => abort.abort(), owner.startsWith("vici-console-") ? 250_000 : 110_000);
     const enc = new TextEncoder();
     const stream = new ReadableStream(
       {
@@ -214,6 +235,9 @@ export async function handleTestSession(
             }
             abort.signal.throwIfAborted();
             const { type, data } = event as { type?: string; data?: string };
+            if (type !== "groq-usage" && groqUsage.length) {
+              controller.enqueue(enc.encode(JSON.stringify({type:"groq-usage",samples:groqUsage.splice(0),turnId})+"\n"));
+            }
             if (type === "pcm" && data) pcmBytes += Buffer.from(data, "base64").length;
             if (type === "done") synthesized = pcmBytes > 0;
             controller.enqueue(
@@ -231,6 +255,14 @@ export async function handleTestSession(
             await send(event);
           };
           const nativeHandoff = session.requirePlaybackAck && owner.startsWith("vici-");
+          const groqOpening = session.replyProvider === "groq" && owner.startsWith("vici-");
+          const liveGroq = groqOpening && !owner.startsWith("vici-console-");
+          const groqRateLimited = (error: unknown) => (error instanceof Error && error.name === "GroqRateLimitError") ||
+            groqUsage.some(sample => (sample as {status?:number}).status===429);
+          const liveLauren = owner.startsWith("vici-") && !owner.startsWith("vici-console-") && session.config.voice === "lauren";
+          const strict = groqOpening ? strictCampaign(session.config.script) : undefined;
+          const faqs = groqOpening ? campaignFaqs(strict ? {script:session.config.script,instructions:"",knowledge:""} : session.config) : [];
+          const faqReply = (input: string) => campaignFaqReply(faqs, input, Boolean(strict));
           const nativeAsks = nativeHandoff ? session.nativeQuestionAsks ??= new Map<string,string>() : undefined;
           const configuredPurpose = nativeHandoff ? scriptPurpose(session.config) : undefined;
           const purposeUnit = (speech: string) => Boolean(configuredPurpose &&
@@ -248,8 +280,20 @@ export async function handleTestSession(
           };
           let text = "", silenceStep = 0;
           let introductionSignaled = false;
+          const cacheRevision = strict ? createHash("sha256").update(session.config.script).digest("hex") :
+            session.replyProvider === "groq" ? dialerScriptRevision(session.config) : undefined;
+          const spokenThisTurn = new Set<string>();
+          let qualificationRepairLine: string | undefined;
+          const speechKey = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
           const streamAgentReply = async (options: Parameters<typeof streamReply>[0]) => {
-            options = { ...options, outbound: true };
+            options = { ...options, outbound: true, ...(cacheRevision ? { cacheRevision, pcmFrameBytes: 960 } : {}) };
+            if (liveLauren && options.voice === "lauren") {
+              options = {
+                ...options,
+                engine: laurenPlayback(options.engine, liveLaurenSpeed),
+                cacheRevision: [options.cacheRevision, `speed-${liveLaurenSpeed}`].filter(Boolean).join(":"),
+              };
+            }
             if (session.speechPhase === "introduction" && !introductionSignaled) {
               introductionSignaled = true;
               await send({type:"introduction"});
@@ -259,11 +303,21 @@ export async function handleTestSession(
             let selectedPresence = false;
             return streamReply({...options, salutation:knownSalutation(session.messages),
               filterSpeech(speech) {
+                speech = options.filterSpeech?.(speech) ?? speech;
+                if (!speech) return "";
                 if (presencePrompt.test(speech)) {
                   if (session.nativePresenceAttempted || selectedPresence || silenceStep === 0) return "";
                   selectedPresence = true;
                 }
                 const step = identifyQuestion(speech);
+                if (groqOpening && !step && session.speechPhase === "conversation") {
+                  if (!asksAutomation(text) && /\b(?:automated|AI|virtual|voice) assistant\b/i.test(speech)) return "";
+                  const key = speechKey(speech);
+                  if (spokenThisTurn.has(key) || speech !== qualificationRepairLine && !asksAutomation(text) && !/\b(?:who are you|who is this|your name|what company|which company)\b/i.test(text) &&
+                      session.messages.some(message => message.role === "assistant" && !message.content.includes("[interrupted]") &&
+                        (message.content.match(/[^.!?]+[.!?]*/g)||[]).some(unit => speechKey(unit) === key))) return "";
+                  spokenThisTurn.add(key);
+                }
                 if (step) {
                   const prior = nativeAsks.get(step.id);
                   const parts = session.questionLedger?.get(step.id)?.parts;
@@ -370,7 +424,7 @@ export async function handleTestSession(
           const speakRepair = async (repair: {kind: string; source?: string}, customerText = "") => {
             if (repair.kind === "introduction") session.introPlaybackComplete = false;
             session.speechPhase = repair.kind === "introduction" ? "introduction" : repair.kind === "purpose" ? "purpose" : "conversation";
-            const introduction = repair.kind === "introduction" ? rephrasedAgentOpening(session.config) : undefined;
+            const introduction = repair.kind === "introduction" ? (groqOpening ? dialerIntroduction(session.config) : rephrasedAgentOpening(session.config)) : undefined;
             if (introduction) {
               await streamAgentReply({messages:[],fixedSpeech:introduction,openingAudio:true,cacheAudio:true,voice:session.config.voice,customerText,signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
               session.introRestartPending = false;
@@ -383,7 +437,8 @@ export async function handleTestSession(
               if(purpose){
                 const reciprocal=/\b(?:how are you|how about (?:you|yourself)|what about you|and you|and yourself)\b/i.test(session.purposeReplyTo || customerText);
                 const greeting=(reciprocal?"I'm doing well, thank you for asking. ":"Great, ")+knownSalutation(session.messages);
-                await streamAgentReply({messages:[],fixedSpeech:greeting+purpose,preparedAudio:session.config.voice === "lauren",voice:session.config.voice,customerText,signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
+                const next = groqOpening ? unfinished(session.messages.slice(1)) : undefined;
+                await streamAgentReply({messages:[],fixedSpeech:[greeting+purpose,next?.speech].filter(Boolean).join(" "),preparedAudio:session.config.voice === "lauren",voice:session.config.voice,customerText,signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
                 if (!session.requirePlaybackAck) session.purposeDelivered=true;
                 return;
               }
@@ -502,6 +557,106 @@ export async function handleTestSession(
               const raw = await request.text();
               if (raw.length > 5000) throw Error("Message too long");
               const body = JSON.parse(raw);
+              if (strict) {
+                if (body.handoffFailed === true || body.interruptedHandoff === session.transferAnnouncementTurn)
+                  session.transferAnnouncementTurn = undefined;
+                text = typeof body.text === "string" ? body.text.trim() : "";
+                await send({type:"strict-script"});
+                const opening = scriptedOpening(strict);
+                const history = session.messages.slice(1);
+                const firstReply = Boolean(text) && !history.some(message => message.role === "user");
+                const event = body.handoffFailed === true ? "The attempted transfer failed. Continue using the script."
+                  : body.opening === true || body.silenceOpening === true ? "Begin the call using the script."
+                  : body.silenceStep === 4 ? "The administrator-configured maximum call duration has been reached. Apply the matching time-limit rule to this transcript. An answered screening question includes a clear yes or no."
+                  : body.silenceStep === 3 ? "The silence timeout occurred before the maximum call duration. Apply any explicit silence rule. Do not apply a maximum-duration action early."
+                  : body.silenceStep ? "The silence timer triggered. Follow any applicable instruction from the script."
+                  : firstReply && opening ? "The opening turn is complete. The caller has now replied. Follow the post-reply pitch or answer their question first, as the script directs. Do not restart the greeting."
+                  : "";
+                const unclearSpeech = !text && body.unclearSpeech === true;
+                if ((!text && !event && !unclearSpeech) || (body.silenceStep === 3 &&
+                  ![strict.fallback,strict.transfer,strict.hangup].some(section=>/\bsilence|\bsilent\b/i.test(section || "")))) {
+                  await send({type:"done"});
+                  return;
+                }
+                if (text) {
+                  session.messages.push({role:"user",content:text});
+                  await send({type:"user",text});
+                  const conduct = conductDecision(text, false, undefined);
+                  if (conduct?.kind === "end" && conduct.reason === "abusive_language") {
+                    session.endedReason = conduct.reason;
+                    await send({type:"end_call",reason:conduct.reason,immediate:true});
+                    await send({type:"done"});
+                    return;
+                  }
+                }
+                const fixedOpening = !text && (body.opening || body.silenceOpening) && !history.length ? opening : undefined;
+                const fixedPitch = firstReply && /^(?:hello|hi|hey)(?: there)?[.! ]*$/i.test(text) ? scriptedPitch(strict) : undefined;
+                const mixedAnswer = text ? splitAnswerAndQuestion(text) : undefined;
+                const faq = text && !mixedAnswer ? faqReply(text) : undefined;
+                const silencePrompt = !text && !body.retryFailedSpeech ? scriptedSilencePrompt(strict,history,body.silenceStep) : undefined;
+                const fixed = (unclearSpeech ? scriptedClarification(strict) : undefined) || fixedOpening || fixedPitch || silencePrompt ||
+                  scriptedFaqContinuation(strict,history,scriptedPurposeReply(strict,history,text) || faq);
+                const sideAnswer = mixedAnswer ? faqReply(mixedAnswer.question) : undefined;
+                const ageDecision = text ? scriptedAgeDecision(strict,history,text) : undefined;
+                const advance = text ? scriptedQuestionAdvance(strict,history,text) : undefined;
+                const scriptReply = body.silenceStep === 4 ? scriptedDeadline(strict,history) :
+                  advance && sideAnswer ? {...advance,speech:`${sideAnswer} ${advance.speech}`} : advance;
+                const result = ageDecision ?? scriptReply ?? (fixed
+                  ? {speech:fixed,action:"listen",rule:"",delivery:fixedOpening || fixedPitch ? "warm" : "neutral"}
+                  : await (async () => {
+                    try {
+                      const response = await groqStructuredReply({
+                        signal:abort.signal,
+                        body:JSON.stringify({messages:strictMessages(session.config.script,session.messages.slice(1),[event,text?"If the caller asks a question, answer it first, then ask the single next pending scripted question in the same reply when the script permits. If the caller also answers screening, apply that answer before selecting the next question.":""].filter(Boolean).join(" "),{includeFullHistory:body.silenceStep===4,includeFaq:Boolean(text)}),format:replyFormat,maxCompletionTokens:700}),
+                      },session.groqKey,recordGroqUsage,liveGroq);
+                      return parseStrictReply(JSON.parse((await response.json()).message.content),strict);
+                    } catch (error) {
+                      if (liveGroq && groqRateLimited(error) && !abort.signal.aborted && text &&
+                          !body.silenceStep && body.handoffFailed !== true) {
+                        const fallback = !mixedAnswer && faqReply(text) ||
+                          /[“"]([^”"\n]+)[”"]/.exec(strict.fallback || "")?.[1] ||
+                          "Could you say that again, please?";
+                        console.warn("[Shahvex Groq rate limit recovery]",{turnId});
+                        return {speech:fallback,action:"listen",rule:"",delivery:"patient"};
+                      }
+                      if (liveGroq && groqRateLimited(error)) throw error;
+                      if (abort.signal.aborted || !isCustomerQuestion(text) || body.silenceStep)
+                        throw error;
+                      const fallback = /[“"]([^”"\n]+)[”"]/.exec(strict.fallback || "")?.[1];
+                      if (!fallback) throw error;
+                      console.warn("[Shahvex Groq scripted fallback]", {turnId,error:error instanceof Error?error.message:"unknown"});
+                      return {speech:fallback,action:"listen",rule:"",delivery:"neutral"};
+                    }
+                  })());
+                if (body.silenceStep === 3 && result.action !== "listen" && /maximum|time limit/i.test(result.rule)) {
+                  await send({type:"done"});
+                  return;
+                }
+                const transfer = result.action === "transfer";
+                const speed = session.config.laurenSpeed ?? 1;
+                const liveSpeed = result.action === "listen" && isScriptedAgeQuestion(strict,result.speech) ? 1.15 : liveLaurenSpeed;
+                const playback = liveGroq ? liveScriptPlayback(engine,result.speech,transfer,liveSpeed) : {
+                  fixedSpeech:result.speech,
+                  engine:laurenPlayback(engine,speed,result.delivery),
+                  cacheAudio:true,
+                  cacheRevision:`${cacheRevision}:lauren-delivery-v2:${result.delivery}${speed===1?"":`:speed-${speed}`}`,
+                  pcmFrameBytes:960,
+                };
+                if (transfer) {
+                  session.transferAnnouncementTurn = turnId;
+                  await send({type:"handoff-announcement",announcement:playback.fixedSpeech,strictRule:result.rule,immediate:!result.speech});
+                }
+                if (!history.some(message => message.role === "assistant" && /\bhow are you\b[^?]*\?\s*$/i.test(message.content)) &&
+                    /\bhow are you\b[^?]*\?\s*$/i.test(result.speech))
+                  await send({type:"introduction"});
+                if (result.speech) await streamReply({...playback,
+                  ...(result.speech.startsWith(wellbeingAcknowledgment + " ") ? {continuousFixedSpeech:false} : {}),
+                  messages:[],voice:"lauren",
+                  signal:abort.signal,send,timing,onText:value=>{answer=value;}});
+                if (result.action === "hangup") await send({type:"end_call",reason:"script_end",immediate:!result.speech});
+                await send({type:"done"});
+                return;
+              }
               if (body.handoffFailed === true && owner.startsWith("vici-") && session.transferAnnouncementTurn) {
                 session.transferAnnouncementTurn = undefined;
                 session.scenarioHandoff = undefined;
@@ -517,6 +672,16 @@ export async function handleTestSession(
               text = typeof body.text === "string" ? body.text.trim() : "";
               const silenceOpening = body.silenceOpening === true &&
                 (nativeHandoff || owner.startsWith("manual-audio-")) && session.messages.length === 1;
+              if (groqOpening && body.opening === true && !text) {
+                session.speechPhase = previousSpeechPhase;
+                if (session.config.first !== "customer" && !session.messages.some(message => message.role === "user") &&
+                    (session.messages.length === 1 || body.silenceOpening === true)) {
+                  await streamAgentReply({messages:[],fixedSpeech:"Hello.",openingAudio:true,cacheAudio:true,
+                    voice:session.config.voice,signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
+                }
+                await send({type:"done"});
+                return;
+              }
               if(body.opening===true && session.config.first==="customer" && !silenceOpening && !session.messages.some(m=>m.role==="user")){
                 session.speechPhase=previousSpeechPhase;await send({type:"done"});return;
               }
@@ -553,12 +718,15 @@ export async function handleTestSession(
                   await speakRepair({kind:"purpose"});
               } else {
                 const next = unfinished(session.messages.slice(1));
-                if (next && nativeAsks?.has(next.id)) await skipQuestion(next.id,"unanswered");
+                if (next && nativeAsks?.has(next.id)) {
+                  if (groqOpening) { await send({type:"done"});return; }
+                  await skipQuestion(next.id,"unanswered");
+                }
                 await advanceNative("",false);
               }
               await send({type:"done"});return;
             }
-            if (nativeHandoff && silenceStep && session.failedSpeech?.question) {
+            if (nativeHandoff && !groqOpening && silenceStep && session.failedSpeech?.question) {
               session.failedSpeech = undefined;
               await send({type:"done"});return;
             }
@@ -570,8 +738,19 @@ export async function handleTestSession(
                 session.failedSpeech = undefined;
                 if (failed?.question) {
                   const next = unfinished(session.messages.slice(1));
-                  if (next?.question === failed.question) await speakResumed({...failed,speech:next.speech});
+                  if (next?.question === failed.question) {
+                    repeatQuestionId = next.id;
+                    await speakResumed({...failed,speech:next.speech});
+                  }
                 } else if (failed) await speakResumed(failed);
+                else if (groqOpening && !session.purposeDelivered && session.introPlaybackComplete)
+                  await speakRepair({kind:"purpose"});
+                else if (groqOpening && session.purposeDelivered) {
+                  const next = unfinished(session.messages.slice(1));
+                  if (next && !nativeAsks?.has(next.id)) await advanceNative("",false);
+                  else await streamAgentReply({messages:[],fixedSpeech:"I'm sorry, I couldn't finish my reply.",voice:session.config.voice,
+                    signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
+                }
                 await send({type:"done"});return;
               } else {
                 abandonPlayback();
@@ -595,8 +774,10 @@ export async function handleTestSession(
             const followsPresenceCheck = !precedingSpeech.includes("[interrupted]") &&
               /\b(?:can you hear me(?: clearly| now)?|are you (?:still )?there)\?/i.test(precedingSpeech) &&
               session.messages.at(-1)?.role === "assistant";
+            const qualificationIntent = groqOpening ? qualificationRepair(text) : undefined;
             const hearingIntent = session.requirePlaybackAck
-              ? hearingRecoveryIntent(text, session.awaitingHearingConfirmation || followsPresenceCheck)
+              ? hearingRecoveryIntent(text, session.awaitingHearingConfirmation || followsPresenceCheck) ||
+                (groqOpening && qualificationIntent === "hearing" ? "check" : undefined)
               : undefined;
             const confirmingPresence = hearingIntent === "confirmation" || followsPresenceCheck &&
               (isPresenceConfirmation(text) || isPresenceCheck(text) ||
@@ -623,7 +804,8 @@ export async function handleTestSession(
                   committed: true,
                 });
               const conversationOnly=Boolean(interruptedHandoff || acknowledgesExplanation || healthSideTopic(text)||personalSideReply(text)||isGeneralHealthQuestion(text) ||
-                hearingIntent || confirmingPresence || session.requirePlaybackAck && (!session.purposeDelivered || !session.purposeAcknowledged));
+                hearingIntent || confirmingPresence || qualificationIntent === "clarification" ||
+                session.requirePlaybackAck && (!session.purposeDelivered || !session.purposeAcknowledged));
               session.messages.push({ role: "user", content: text,...(conversationOnly?{conversationOnly:true}:{}) });
               await send({
                 type: "user",
@@ -646,12 +828,19 @@ export async function handleTestSession(
             }
             const activeQuestion = nativeAsks?.size ? unfinished(session.messages.slice(1,-1)) : undefined;
             const currentQuestion = activeQuestion && nativeAsks?.has(activeQuestion.id) ? activeQuestion : undefined;
-            const scenario = nativeHandoff && text ? scenarioDecision(currentQuestion?.question, text) : undefined;
+            const ageRange = groqOpening ? planned.map(step => configuredAgeRange(step.question)).find(Boolean) : undefined;
+            const age = ageRange ? statedAge(text) : undefined;
+            const ageReply = ageRange && age !== undefined && /\b(?:eliminat\w*|too old|qualif\w*|age|correct|years old)\b/i.test(text)
+              ? `${age} is ${age >= ageRange.lower && age <= ageRange.upper ? "within" : "outside"} the ${ageRange.lower} to ${ageRange.upper} age range. Age alone doesn't determine eligibility.`
+              : undefined;
+            const scenario = nativeHandoff && text ? scenarioDecision(
+              groqOpening && configuredAgeRange(currentQuestion?.question) ? undefined : currentQuestion?.question, text
+            ) : undefined;
             const speakFixed = (fixedSpeech: string, preparedAudio = false) => streamAgentReply({messages:[],fixedSpeech,preparedAudio,
               voice:session.config.voice,customerText:text,signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
             const closeScenario = async (goodbye: string) => {
               session.endedReason = "customer_request";
-              await speakFixed(goodbye);
+              await speakFixed(goodbye, groqOpening && goodbye === "Thank you for your time. Goodbye.");
               await send({type:"end_call",reason:"customer_request"});
               await send({type:"done"});
             };
@@ -722,10 +911,10 @@ export async function handleTestSession(
               Boolean(previousAssistant && isTransferOffer(previousAssistant) &&
                 affirmativeTransferConsent(text) && transferConsent(session.messages.slice(1)));
             const configuredAnnouncement = configuredTransferAnnouncement(session.config.script);
-            const announceHandoff = async (announcement: string, scenarioHandoff?: "assistance" | "requested" | "repeat") => {
+            const announceHandoff = async (announcement: string, scenarioHandoff?: "assistance" | "requested" | "repeat", scriptFinalYes = false) => {
               session.transferAnnouncementTurn = turnId;
               session.scenarioHandoff = scenarioHandoff;
-              await send({type:"handoff-announcement",turnId,scenarioHandoff,announcement:applySalutation(announcement,knownSalutation(session.messages))});
+              await send({type:"handoff-announcement",turnId,scenarioHandoff,scriptFinalYes,announcement:applySalutation(announcement,knownSalutation(session.messages))});
               const preceding = answer;
               await streamAgentReply({messages:[],fixedSpeech:announcement,preparedAudio:session.config.voice === "lauren",voice:session.config.voice,
                 customerText:text,signal:abort.signal,engine,send,timing,onText:value=>{answer=[preceding,value].filter(Boolean).join(" ");}});
@@ -764,7 +953,7 @@ export async function handleTestSession(
               await announceHandoff(scenarioAnnouncement(session.config.script,reason),reason);
               return;
             }
-            if (requestedRepeat) {
+            if (requestedRepeat && !groqOpening) {
               if (currentQuestion) {
                 const repeated = session.rephrasedQuestions ??= new Set<string>();
                 if (!repeated.has(currentQuestion.id)) {
@@ -790,16 +979,38 @@ export async function handleTestSession(
               }
               await send({type:"done"});return;
             }
-            if (scenario?.action === "CALLBACK") {
+            if (scenario?.action === "CALLBACK" && (!groqOpening || /^(?:please )?(?:can you |could you |would you )?call me (?:back|later|tomorrow)\b/i.test(text))) {
               await closeScenario("I can't schedule a callback on this call. Thank you for your time. Goodbye.");
+              return;
+            }
+            if (groqOpening && text && !session.purposeDelivered && !explicitTransfer &&
+                (session.introRestartPending || !flowHistory.some(message => message.role === "assistant" &&
+                  !/^hello[.!?]*(?: \[interrupted\])?$/i.test(message.content.trim())))) {
+              const introduction = dialerIntroduction(session.config);
+              const asksIdentity = /\b(?:who are you|who is this|your name|what company|which company)\b/i.test(text);
+              const openingReply = faqReply(text) ||
+                (asksAutomation(text) ? "I'm an automated assistant." : undefined) ||
+                (asksCallingPurpose(text) ? scriptPurpose(session.config) : undefined) ||
+                (!asksIdentity && isCustomerQuestion(text)
+                  ? await contextualQuestionReply(session.config,text,flowHistory,{signal:abort.signal}) ||
+                    "I don't have that information."
+                  : undefined);
+              session.speechPhase = "introduction";
+              session.introPlaybackComplete = false;
+              session.introRestartPending = false;
+              await streamAgentReply({messages:[],fixedSpeech:[openingReply,introduction].filter(Boolean).join(" "),
+                openingAudio:true,cacheAudio:!openingReply,voice:session.config.voice,customerText:text,
+                signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
+              await send({type:"done"});
               return;
             }
             const greetingOnly = isGreetingOnly(text);
             if (nativeHandoff && greetingOnly && previousSpeechPhase === "introduction" && !session.purposeDelivered) {
-              await speakRepair({kind:session.introRephrased ? "purpose" : "introduction"},text);
+              const completedIntro = groqOpening && session.introPlaybackComplete;
+              await speakRepair({kind:completedIntro || session.introRephrased ? "purpose" : "introduction"},text);
               await send({type:"done"});return;
             }
-            if (greetingOnly && (session.purposeDelivered || session.purposeReplyTo !== undefined)) {
+            if (greetingOnly && !qualificationIntent && (session.purposeDelivered || session.purposeReplyTo !== undefined)) {
               if (session.purposeDelivered) {
                 session.purposeAcknowledged = true;
                 const next = firstUnanswered();
@@ -808,7 +1019,7 @@ export async function handleTestSession(
               }
               await send({type:"done"});return;
             }
-            if (nativeAsks && planned.length && confirmingPresence && !handoffWaiting(flowHistory) && !session.awaitingEndDecision) {
+            if (!groqOpening && nativeAsks && planned.length && confirmingPresence && !handoffWaiting(flowHistory) && !session.awaitingEndDecision) {
               if (!session.purposeDelivered && !session.nativePurposeAttempted) {
                 if (session.introPlaybackComplete) await speakRepair({kind:"purpose"},text);
                 else if (session.hearingResume?.phase === "introduction") await speakResumed(session.hearingResume);
@@ -821,13 +1032,15 @@ export async function handleTestSession(
               }
               await send({type:"done"});return;
             }
-            if (hearingIntent && !handoffWaiting(flowHistory) && !session.awaitingEndDecision) {
+            if (hearingIntent && !(groqOpening && session.purposeDelivered) && !handoffWaiting(flowHistory) && !session.awaitingEndDecision) {
               const resumable = session.hearingResume;
               const saved = session.purposeDelivered && resumable?.phase === "purpose" ? undefined : resumable;
               const question = !nativeHandoff && session.purposeAcknowledged ? firstUnanswered()?.speech : undefined;
               const prefix = hearingIntent === "complaint" ? "Let me repeat that. " :
                 hearingIntent === "check" ? "Yes, I can hear you. " : "";
               let target = question ? {speech:question,phase:"conversation" as const,question:firstUnanswered()?.question} : saved?.question ? undefined : saved;
+              if (groqOpening && !session.purposeDelivered && session.introPlaybackComplete && spokenPurpose)
+                target = {speech:spokenPurpose,phase:"purpose"};
               if (hearingIntent === "confirmation" && target?.phase === "introduction" && session.introPlaybackComplete) {
                 target = spokenPurpose ? {speech:spokenPurpose,phase:"purpose"} : undefined;
               }
@@ -839,6 +1052,40 @@ export async function handleTestSession(
               else if (prefix) await streamAgentReply({messages:[],fixedSpeech:prefix.trim(),voice:session.config.voice,signal:abort.signal,engine,send,timing,onText:value=>{answer=value;}});
               await send({type:"done"});return;
             }
+            const repairIntent = session.purposeDelivered && !session.awaitingEndDecision && !handoffWaiting(flowHistory)
+              ? qualificationIntent : undefined;
+            const repairStep = repairIntent ? currentQuestion ?? firstUnanswered() : undefined;
+            if (repairIntent && repairStep && (repairIntent !== "relevance" || /\b(?:rebate|money back|refund)\b/i.test(repairStep.question))) {
+              session.purposeAcknowledged = true;
+              const customerTurn = session.messages.at(-1);
+              if (customerTurn?.role === "user" && !customerTurn.conversationOnly) {
+                customerTurn.conversationOnly = true;
+                await send({type:"conversation-only"});
+              }
+              qualificationRepairLine = preparedReplies[repairIntent === "relevance" ? "rebateRelevance" : repairIntent];
+              repeatQuestionId = repairStep.id;
+              const lastCustomerIndex = flowHistory.findLastIndex(message => message.role === "user");
+              const priorFaq = repairIntent !== "relevance" && lastCustomerIndex >= 0
+                ? faqReply(flowHistory[lastCustomerIndex].content) : undefined;
+              const faqWasHeard = priorFaq && flowHistory.slice(lastCustomerIndex + 1).some(message =>
+                message.role === "assistant" && !message.content.includes("[interrupted]") && message.content.includes(priorFaq));
+              if (priorFaq && !faqWasHeard) {
+                await speakFixed(qualificationRepairLine, session.config.voice === "lauren");
+                const preceding = answer;
+                qualificationRepairLine = priorFaq;
+                if (preceding) await send({type:"delta",text:" "});
+                await streamAgentReply({messages:[],fixedSpeech:`${priorFaq} ${repairStep.speech}`,
+                  preparedAudio:session.config.voice === "lauren",voice:session.config.voice,signal:abort.signal,engine,send,timing,
+                  onText:value=>{answer=[preceding,value].filter(Boolean).join(" ");}});
+              } else await speakFixed(`${qualificationRepairLine} ${repairStep.speech}`, session.config.voice === "lauren");
+              await send({type:"done"});return;
+            }
+            if (repairIntent === "hearing" || repairIntent === "clarification") {
+              qualificationRepairLine = repairIntent === "hearing" ? preparedReplies.hearing : "Let me explain the purpose of the call.";
+              await speakFixed([qualificationRepairLine, repairIntent === "clarification" ? spokenPurpose : undefined].filter(Boolean).join(" "),
+                session.config.voice === "lauren");
+              await send({type:"done"});return;
+            }
             const representativeReply = (input: string) => configuredRepresentativeReply(session.config, input, flowHistory) ||
               (nativeHandoff && /\b(?:are you (?:a )?(?:robot|automated|AI|real person|human)|is this (?:a )?(?:robot|real person))\b/i.test(input)
                 ? "I'm an automated assistant." : undefined) ||
@@ -848,8 +1095,26 @@ export async function handleTestSession(
                 ? "Part B is Medicare medical coverage." : undefined) ||
               (nativeHandoff && /\b(?:do you need|should I give you) my (?:Medicare|card|Social Security) number\b/i.test(input)
                 ? "Please keep that number private." : undefined);
-            let representative = representativeReply(text);
+            const identityReply = (input: string) => {
+              if (!groqOpening) return undefined;
+              const {company} = voiceIdentity({...session.config,instructions:""});
+              const identity = `I'm ${session.config.name}${company ? " from " + company : ""}.`;
+              if (asksAutomation(input)) return `This is an automated voice. ${identity}`;
+              if (/\b(?:who are you|who is this|your name|what company|which company)\b/i.test(input)) return identity;
+            };
+            let representative = identityReply(text) || representativeReply(text);
+            const asksToContinue = /^(?:(?:well|okay|ok)[, .]+)*(?:what else (?:do you have to say|is there)|go ahead|please continue)[.!? ]*$/i.test(text);
+            if (groqOpening && (session.purposeDelivered || session.nativePurposeAttempted && asksToContinue)) {
+              session.purposeDelivered = true;
+              session.purposeAcknowledged = true;
+              if (!currentQuestion && asksToContinue) {
+                await advanceNative("", false);
+                await send({type:"done"});return;
+              }
+            }
             let answered = false;
+            let finalAnswer: "yes" | "no" | undefined;
+            let answeredSideQuestion: string | undefined;
             if (session.purposeAcknowledged && !confirmingPresence && !acknowledgesExplanation) {
               const currentStep = unfinished(session.messages.slice(1,-1));
               const current = currentStep?.question;
@@ -858,21 +1123,29 @@ export async function handleTestSession(
                 turn.content.includes("?") && !/\b(?:can you hear me|are you still there)\?/i.test(turn.content) &&
                 canonicalQuestion(turn.content, [current || ""]));
               if (current && currentStep && entry && lastAssistant && (!nativeAsks || entry.status === "delivered" || nativeAsks.has(currentStep.id))) {
-                const answerThenSide = text.match(/^((?:yes|no|yeah|nope|yep)[,.!]?)\s+(.+)$/i);
-                const parts = text.match(/^([\s\S]+?)[,;]\s+((?:why|what|who|how|where|when)\b.+)$/i) || text.match(/^([\s\S]+?[.!])\s+([\s\S]+)$/) || text.match(/^((?:yes|no|yeah|nope|yep)),\s*(.+)$/i) ||
+                const answerThenSide = text.match(/^((?:yes|no|yeah|nope|yep)[,.!]?)\s+(?:(?:and|but)\s+)?(.+)$/i);
+                const parts = text.match(/^([\s\S]+?)[,;]\s+(?:(?:and|but)\s+)?((?:why|what|who|how|where|when|are|can|could|would)\b.+)$/i) || text.match(/^([\s\S]+?[.!])\s+([\s\S]+)$/) || text.match(/^((?:yes|no|yeah|nope|yep)),\s*(.+)$/i) ||
                   (answerThenSide && (asksCompanyLocation(answerThenSide[2]) || representativeReply(answerThenSide[2]) ||
-                    healthSideTopic(answerThenSide[2]) || personalSideReply(answerThenSide[2]) || isCustomerQuestion(answerThenSide[2]))
+                    faqReply(answerThenSide[2]) || healthSideTopic(answerThenSide[2]) || personalSideReply(answerThenSide[2]) || isCustomerQuestion(answerThenSide[2]))
                     ? answerThenSide : null);
-                const sideRepresentative = parts && representativeReply(parts[2]);
-                const sideQuestion = parts && (sideRepresentative || isCustomerQuestion(parts[2]) || healthSideTopic(parts[2]) || personalSideReply(parts[2])) ? parts[2] : undefined;
+                const sideRepresentative = parts && (identityReply(parts[2]) || representativeReply(parts[2]));
+                const sideQuestion = parts && (sideRepresentative || faqReply(parts[2]) || isCustomerQuestion(parts[2]) || healthSideTopic(parts[2]) || personalSideReply(parts[2])) ? parts[2] : undefined;
                 const trailingAnswer = /^(.+?[?.!])\s+((?:yes|no|yeah|nope|yep)[.!]?)$/i.exec(text);
                 const leadingRepresentative = trailingAnswer && representativeReply(trailingAnswer[1]);
                 representative = sideRepresentative || leadingRepresentative || representative;
                 const spokenResponse = leadingRepresentative && trailingAnswer ? trailingAnswer[2] :
                   sideQuestion && parts ? (questionReason.test(sideQuestion) ? parts[1].replace(/[.!]$/, "") : parts[1]) : text;
-                const polarity = nativeHandoff && currentQuestion?.id === currentStep.id &&
-                  /^(?:are|is|am|do|does|did|have|has|can|could|would|will|was|were|should)\b/i.test(current)
-                  ? conversationalPolarity(spokenResponse) : undefined;
+                const polarityQuestion = nativeHandoff && currentQuestion?.id === currentStep.id &&
+                  /^(?:are|is|am|do|does|did|have|has|can|could|would|will|was|were|should)\b/i.test(current);
+                const currentAgeRange = groqOpening ? configuredAgeRange(current) : undefined;
+                const polarity = currentAgeRange && age !== undefined
+                  ? (age >= currentAgeRange.lower && age <= currentAgeRange.upper ? "yes" : "no")
+                  : polarityQuestion ? (groqOpening ? rebatePolarity(current, spokenResponse) : undefined) ||
+                    conversationalPolarity(spokenResponse) : undefined;
+                const pilotFinalQuestion = groqOpening && polarityQuestion && currentStep.id === planned.at(-1)?.id;
+                const finalPolarity = !pilotFinalQuestion ? undefined :
+                  /^(?:yes|yeah|yep|yup)[.! ]*$/i.test(spokenResponse.trim()) ? "yes" :
+                  /^(?:no|nope|nah)[.! ]*$/i.test(spokenResponse.trim()) ? "no" : polarity;
                 const response = polarity === "yes" ? "Yes." : polarity === "no" ? "No." : spokenResponse;
                 const coverageQuestion = /\b(?:Part A|Part B|Medicaid)\b/i.test(current);
                 const passive = /^(?:okay|ok|sure|right|hmm|hm|mm|mhm|mm[- ]?hmm)[.!? ]*$/i.test(response);
@@ -883,7 +1156,7 @@ export async function handleTestSession(
                 const previousParts = scriptMemory(session.messages.slice(1,-1)).parts.get(memoryQuestionKey(current));
                 const partsAfter = suppliedParts(currentStep.parts,response,previousParts,entry.status==="delivered");
                 const gainedPart = partsAfter.size > (previousParts?.size || 0);
-                const asksInstead = isCustomerQuestion(response) || Boolean(healthSideTopic(response) || personalSideReply(response)) || /\?/.test(response) || Boolean(scenario?.assistance && !scenario.answer);
+                const asksInstead = !(currentAgeRange && age !== undefined) && (isCustomerQuestion(response) || Boolean(faqReply(response) || healthSideTopic(response) || personalSideReply(response)) || /\?/.test(response) || Boolean(scenario?.assistance && !scenario.answer));
                 const rebateQuestion = /\b(?:rebate|refund|money back)\b/i.test(current);
                 const rebateAnswer = !rebateQuestion || /^(?:yes|no|yeah|yep|yup|nope|correct)\b|\b(?:rebate|refund|money back|on (?:my|a|the) card|(?:get|receive|getting|receiving) (?:\$?\d+|nothing))\b/i.test(response)
                   || answersAffirmatively(current,response);
@@ -893,13 +1166,14 @@ export async function handleTestSession(
                     (!nativeAsks || !/^(?:yes|no|yeah|yep|nope|correct)\b/i.test(response) ||
                        /^(?:are|is|am|do|does|did|have|has|can|could|would|will|was|were|should)\b/i.test(current)) &&
                     (entry.status === "delivered" || nativeAsks?.has(currentStep.id) || clearBeforeAck) &&
-                    (scenario?.action === "NEXT" || scenario?.action === "TRANSFER" && !scenario.assistance ||
+                    (Boolean(currentAgeRange && age !== undefined) || scenario?.action === "NEXT" || scenario?.action === "TRANSFER" && !scenario.assistance ||
                      questionMemory([{role:"assistant",content:current},{role:"user",content:response}]).completed.length > 0));
-                const outcome = !representative && configuredQuestionOutcome(session.config.script,session.config.instructions,session.config.knowledge,current,response);
+                const outcome = !currentAgeRange && !representative && configuredQuestionOutcome(session.config.script,session.config.instructions,session.config.knowledge,current,response);
                 if (outcome) {
                   questionOutcomes.set(currentStep.id,outcome);
                   answered = true;
                 }
+                if (pilotFinalQuestion && !finalPolarity && !outcome) answered = false;
                 if (!answered && (!sideQuestion && passive || coverageQuestion && !recognizedCoverage && !isCustomerQuestion(text))) {
                   const customerTurn = session.messages.at(-1);
                   if (customerTurn?.role === "user") customerTurn.conversationOnly = true;
@@ -922,10 +1196,41 @@ export async function handleTestSession(
                     if (nativeAsks || sideQuestion || leadingRepresentative || answered && !outcome && entry.response !== response) await send(polarity
                       ? {type:"business-answer",response:spokenResponse,interpretedAs:polarity}
                       : {type:"business-answer",response:answered ? entry.response : response});
-                    text = leadingRepresentative && trailingAnswer ? trailingAnswer[1] : sideQuestion ?? text;
+                    answeredSideQuestion = leadingRepresentative && trailingAnswer ? trailingAnswer[1] : sideQuestion;
+                    text = answeredSideQuestion ?? text;
+                  }
+                  if (finalPolarity && answered &&
+                      !plan(scriptMemory(session.messages.slice(1))).some(step =>
+                        step.applicability !== "not_applicable" && step.status !== "answered")) {
+                    finalAnswer = finalPolarity;
                   }
                 }
               }
+            }
+            if (finalAnswer && groqOpening) {
+              const reply = representative || (answeredSideQuestion
+                ? faqReply(answeredSideQuestion) || await contextualQuestionReply(session.config,answeredSideQuestion,flowHistory,{signal:abort.signal}) ||
+                  "I don't have confirmed information about that."
+                : undefined);
+              const explanation = [ageReply, reply].filter(Boolean).join(" ");
+              if (explanation) await speakFixed(explanation);
+            }
+            if (finalAnswer === "no") {
+              await closeScenario("Thank you for your time. Goodbye.");
+              return;
+            }
+            if (finalAnswer === "yes") {
+              if (requiresTransferAcceptance(session.config.script + "\n" + session.config.instructions) &&
+                  !transferConsent(session.messages.slice(1))) {
+                const preceding = answer;
+                if (preceding) await send({type:"delta",text:" "});
+                await streamAgentReply({messages:[],fixedSpeech:configuredTransferOffer(session.config.script) || preparedReplies.transferPermission,
+                  preparedAudio:session.config.voice === "lauren",voice:session.config.voice,signal:abort.signal,engine,send,timing,
+                  onText:value=>{answer=[preceding,value].filter(Boolean).join(" ");}});
+                await send({type:"done"});return;
+              }
+              await announceHandoff(requestedTransferAnnouncement(session.config.script), undefined, true);
+              return;
             }
             if (nativeAsks && planned.length && session.purposeDelivered &&
                 (session.purposeAcknowledged || representative || asksCallingPurpose(text))) {
@@ -934,11 +1239,37 @@ export async function handleTestSession(
               const preparedSideReply = healthSideTopic(text)?.answer || personalSideReply(text);
               const healthQuestion = isGeneralHealthQuestion(text);
               const sideQuestion = isCustomerQuestion(text) || Boolean(preparedSideReply) || healthQuestion || questionReason.test(text) || /\?/.test(text);
-              const sideReply = representative || (asksCallingPurpose(text) ? spokenPurpose : undefined);
+              const previousAge = groqOpening && ageRange ? flowHistory.filter(message => message.role === "user")
+                .map(message => statedAge(message.content)).findLast(value => value !== undefined) : undefined;
+              const ageConcern = /\b(?:eliminat\w*|too old|over my age)\b/i.test(text) ||
+                previousAge !== undefined && /\bam I correct\b/i.test(text);
+              const configuredFaq = faqReply(text);
+              const sideReply = configuredFaq || ageReply ||
+                (groqOpening && ageRange && ageConcern
+                  ? previousAge !== undefined && previousAge >= ageRange.lower && previousAge <= ageRange.upper
+                    ? `Your age of ${previousAge} is inside the configured range. A specialist would check the plan details.`
+                    : `The age range for this question is ${ageRange.lower} to ${ageRange.upper}. A specialist would need to check your plan.`
+                  : undefined) ||
+                representative || (asksCallingPurpose(text) ? spokenPurpose : undefined) ||
+                (groqOpening && /\b(?:are you (?:gonna|going to) (?:speak|say)|not (?:talking|saying)|can you hear me)\b/i.test(text)
+                  ? flowHistory.some(message=>message.role==="assistant"&&message.content===preparedReplies.hearing)
+                    ? preparedReplies.continuing : preparedReplies.hearing
+                  : undefined) ||
+                (groqOpening && requestedRepeat && previous && /\b(?:rebate|money back)\b/i.test(previous.question)
+                  ? preparedReplies.rebateClarification : undefined) ||
+                (groqOpening && requestedRepeat && previous && ageRange && configuredAgeRange(previous.question)
+                  ? `I was asking about the ${ageRange.lower} to ${ageRange.upper} age range.` : undefined) ||
+                (groqOpening && /\bcall (?:me )?back\b/i.test(text)
+                  ? preparedReplies.callback : undefined) ||
+                (groqOpening && /\bhow long\b/i.test(text) ? preparedReplies.timing : undefined) ||
+                (groqOpening && /\bhow do you (?:go about|do|review|check)\b/i.test(text) &&
+                 /\blicensed specialist\b[^.!?\n]*\b(?:look up|review|check)\b[^.!?\n]*\bplan\b/i.test(session.config.script)
+                  ? preparedReplies.review : undefined);
               const pending = unfinished(session.messages.slice(1));
-              const sideTurn = !isListeningSignal(text) && !handoffWaiting(flowHistory) &&
-                (sideQuestion || !answered && previous && !session.messages.at(-1)?.businessResponse);
-              if ((pending || answered || preparedSideReply || healthQuestion) && sideTurn && !requestedRepeat) {
+              const sideTurn = !handoffWaiting(flowHistory) &&
+                (Boolean(sideReply) || !isListeningSignal(text) &&
+                  (sideQuestion || !answered && previous && !session.messages.at(-1)?.businessResponse));
+              if ((pending || answered || preparedSideReply || healthQuestion) && sideTurn && (!requestedRepeat || groqOpening)) {
                 const customerTurn = session.messages.at(-1);
                 if (customerTurn?.role === "user" && !customerTurn.businessResponse && !customerTurn.conversationOnly) {
                   customerTurn.conversationOnly = true;
@@ -951,30 +1282,36 @@ export async function handleTestSession(
                   (questionReason.test(text) ? "It helps me understand which part of the review applies to you." : undefined) ||
                   preparedSideReply ||
                   await contextualQuestionReply(session.config,text,flowHistory,{signal:abort.signal});
-                if (knownReply) {
-                  await speakFixed(knownReply, session.config.voice === "lauren" && Boolean(preparedSideReply || questionReason.test(text)));
-                } else if (sideQuestion || !/^(?:um|uh|hmm|hm|mm)[.! ]*$/i.test(text)) {
+                const alreadyDelivered = groqOpening && !sideQuestion && !configuredFaq && knownReply && flowHistory.some(message => message.role === "assistant" &&
+                  !message.content.includes("[interrupted]") && message.content.includes(knownReply));
+                if (knownReply && !alreadyDelivered) {
+                  if (configuredFaq) qualificationRepairLine = configuredFaq;
+                  await speakFixed(knownReply, session.config.voice === "lauren" && Boolean(configuredFaq || preparedSideReply || questionReason.test(text) || groqOpening && Object.values(preparedReplies).includes(knownReply)));
+                } else if (!knownReply && (sideQuestion || !/^(?:um|uh|hmm|hm|mm)[.! ]*$/i.test(text))) {
                   try { await streamAgentReply({
                     messages:[{role:"system",content:healthQuestion ? GENERAL_HEALTH_RULES : session.messages[0].content +
-                      "\nRespond to what the customer just said in one short, natural statement. A light question can get a playful phrase, and a sad disclosure deserves a soft acknowledgement. Keep the clone's usual pace. Never invent a spouse, family, age, hobbies or personal experiences. Use supplied facts for business details. If you lack the answer, say so briefly. Do not claim eligibility, make promises, offer transfer, restart the pitch, or ask a question. The server handles the next script step."},
+                      "\nRespond to what the customer just said in one short, natural statement. Never volunteer that you are automated or give your identity. Do not estimate processing time or promise a callback. A light question can get a playful phrase, and a sad disclosure deserves a soft acknowledgement. Keep the clone's usual pace. Never invent a spouse, family, age, hobbies or personal experiences. Use supplied facts for business details. If you lack the answer, name the specific detail you cannot confirm. Do not use a generic acknowledgment as the whole reply. Do not claim eligibility, make promises, offer transfer, restart the pitch, or ask a question. The server handles the next script step."},
                       ...flowHistory.slice(-6),{role:"user",content:text}],
                     answerOnly:true,repetitionRetry:true,maxStatementSentences:1,voice:session.config.voice,customerText:text,
                     signal:abort.signal,engine:(port,path,init) => port === 11434
-                      ? engine(port,path,{...init,signal:AbortSignal.any([init?.signal || abort.signal,AbortSignal.timeout(1500)])})
+                      ? engine(port,path,{...init,signal:AbortSignal.any([init?.signal || abort.signal,AbortSignal.timeout(groqOpening ? 3000 : 1500)])})
                       : engine(port,path,init),
                     send,timing,onText:value=>{answer=value;},
-                  }); } catch { abort.signal.throwIfAborted(); }
+                  }); } catch (error) {
+                    abort.signal.throwIfAborted();
+                    if (groqOpening) await timing("side-reply-recovery", {reason:error instanceof Error ? error.name : "unknown"});
+                  }
                 }
-                if (!answer.trim()) await speakFixed(healthQuestion ? medicalFallback :
-                  sideQuestion ? "I don't have that information." : "I understand.", healthQuestion && session.config.voice === "lauren");
+                if (!answer.trim() && !alreadyDelivered) await speakFixed(healthQuestion ? medicalFallback :
+                  groqOpening ? preparedReplies.clarifyCustomer : sideQuestion ? "I don't have that information." : "I understand.",
+                  (healthQuestion || groqOpening) && session.config.voice === "lauren");
                 if (!pending) {
                   if (answered) await advanceNative();
                   await send({type:"done"});return;
                 }
                 const reply = answer;
                 const asked = nativeAsks.has(pending.id);
-                const resume = asked ? rephraseQuestion(pending.speech) : pending.speech;
-                const continuation = asked ? questionContinuation(pending.speech) : resume;
+                const continuation = asked && !groqOpening ? questionContinuation(pending.speech) : pending.speech;
                 if (asked) {
                   repeatQuestionId = pending.id;
                   resumedSpeech = {speech:continuation,phase:"conversation",question:pending.question};
@@ -1011,6 +1348,13 @@ export async function handleTestSession(
             const introWellbeing = isWellbeingReply(text) || (nativeHandoff &&
               /\b(?:at|and|how|about)[.! ]*$/i.test(text) &&
               isWellbeingReply(text.replace(/\s+(?:at|and(?: how(?: about)?)?|how(?: about)?|about)[.! ]*$/i,"")));
+            if (groqOpening && nativeAsks && !configuredPurpose && introWellbeing &&
+                previousSpeechPhase === "introduction" && firstUnanswered()) {
+              session.purposeDelivered = true;
+              session.purposeAcknowledged = true;
+              await advanceNative("", false);
+              await send({type:"done"});return;
+            }
             if(!session.purposeDelivered && introWellbeing && !affirmativeTransferConsent(text) && (previousSpeechPhase==="introduction" || session.introRestartPending)){
               // A real wellbeing answer proves the caller heard the intro question, even if
               // its playback acknowledgment is still in flight. Deliver the purpose once.
@@ -1020,7 +1364,7 @@ export async function handleTestSession(
             const locationQuestion=asksCompanyLocation(text);
             const awaitingPurposeAcknowledgment = Boolean(spokenPurpose && !session.purposeAcknowledged);
             const openingQuestion = awaitingPurposeAcknowledgment && !isListeningSignal(text) &&
-              (/\?/.test(text) || /^(?:who|what|why|where|when|how|are you|do you|can you|could you)\b/i.test(text) ||
+              (Boolean(faqReply(text) || groqOpening && qualificationRepair(text)) || /\?/.test(text) || /^(?:who|what|why|where|when|how|are you|do you|can you|could you)\b/i.test(text) ||
                 /\b(?:how about|what about) (?:you|yourself)\b/i.test(text));
             if (!representative && !locationQuestion && !session.purposeDelivered && (session.introRestartPending || previousSpeechPhase==="introduction" && session.requirePlaybackAck && !session.introPlaybackComplete) && !openingQuestion && !customerRequestsHuman(text,flowHistory) && !healthSideTopic(text) && !personalSideReply(text) && !isGeneralHealthQuestion(text)) {
               await speakRepair({kind:"introduction"},text);await send({type:'done'});return;
@@ -1056,11 +1400,12 @@ export async function handleTestSession(
               if(!interruptedIntro&&!next&&!session.purposeDelivered){const sideAnswer=answer;await speakRepair({kind:"purpose"},text);answer=sideAnswer+" "+answer;}
               await send({type:'done'});return;
             }
-            if (!representative && openingQuestion && spokenPurpose && !customerRequestsHuman(text,flowHistory)) {
+            if ((!representative || groqOpening) && openingQuestion && spokenPurpose && !customerRequestsHuman(text,flowHistory)) {
               session.introRestartPending = false;
               const reciprocal = /\b(?:how about|what about) yourself(?: today)?[.!? ]*$/i.test(text);
-              const knownReply = (reciprocal ? "I'm doing well, thank you for asking." :
-                await contextualQuestionReply(session.config,text,session.messages.slice(1,-1),{signal:abort.signal}));
+              const knownReply = representative || (reciprocal ? "I'm doing well, thank you for asking." :
+                faqReply(text) || (groqOpening && qualificationRepair(text) === "clarification" ? spokenPurpose :
+                  await contextualQuestionReply(session.config,text,session.messages.slice(1,-1),{signal:abort.signal})));
               const deliverPurpose = !session.purposeDelivered;
               if (deliverPurpose) session.speechPhase = "purpose";
               if (!knownReply) {
@@ -1072,8 +1417,9 @@ export async function handleTestSession(
               }
               const courtesy = deliverPurpose ? knownReply?.replace(spokenPurpose,"").trim() : knownReply;
               const spokenAnswer = answer;
-              const fixedSpeech = [courtesy,deliverPurpose ? spokenPurpose : undefined].filter(Boolean).join(" ");
-              if (fixedSpeech) await streamAgentReply({messages:[],fixedSpeech,cacheAudio:nativeHandoff || undefined,voice:session.config.voice,customerText:text,signal:abort.signal,engine,send,timing,
+              const next = groqOpening && deliverPurpose ? firstUnanswered() : undefined;
+              const fixedSpeech = [courtesy,deliverPurpose ? spokenPurpose : undefined,next?.speech].filter(Boolean).join(" ");
+              if (fixedSpeech) await streamAgentReply({messages:[],fixedSpeech,cacheAudio:nativeHandoff || undefined,preparedAudio:groqOpening && session.config.voice === "lauren",voice:session.config.voice,customerText:text,signal:abort.signal,engine,send,timing,
                 onText:value=>{answer=[spokenAnswer,value].filter(Boolean).join(" ");}});
               await send({type:"done"});return;
             }
@@ -1432,7 +1778,13 @@ export async function handleTestSession(
             }
             await send({ type: "done" });
           } catch (error) {
-            if (!abort.signal.aborted)
+            if (!abort.signal.aborted && liveGroq && groqRateLimited(error)) {
+              session.endedReason = "groq_rate_limit";
+              await send({type:"end_call",reason:"groq_rate_limit",immediate:true});
+              return;
+            }
+            if (!abort.signal.aborted) {
+              if (groqOpening) console.warn("[Shahvex Groq turn failed]", {turnId,stage:pcmBytes ? "synthesis_after_pcm" : "before_pcm",error:error instanceof Error ? error.message : "unknown"});
               await send({
                 type: "error",
                 error: publicDemo
@@ -1441,11 +1793,18 @@ export async function handleTestSession(
                     ? error.message
                     : "Local AI service failed",
               });
+            }
           } finally {
             if (!synthesized && !abort.signal.aborted && session.transferAnnouncementTurn === turnId)
               session.transferAnnouncementTurn = undefined;
             if ((!synthesized || abort.signal.aborted) && session.speechPhase === "introduction" && !session.introPlaybackComplete) session.introRestartPending = true;
-            if (answer.trim()) {
+            if(strict&&answer.trim()){
+              const complete=synthesized&&!abort.signal.aborted;
+              if(complete)session.lastCompletedTurnId=turnId;
+              const message={role:"assistant" as const,content:answer+(complete&&!session.requirePlaybackAck?"":" [interrupted]")};
+              session.messages.push(message);
+              if(complete&&session.requirePlaybackAck)session.pendingPlayback={turnId,phase:"conversation",message,endOffer:false};
+            } else if (answer.trim()) {
               const complete = synthesized && !abort.signal.aborted;
               if (complete) session.lastCompletedTurnId=turnId;
               const phase = session.speechPhase === "introduction" ? "introduction" :
@@ -1486,6 +1845,9 @@ export async function handleTestSession(
               )
                 session.messages[0].content +=
                   "\nThe session has begun. Avoid unsolicited repeated introductions; answer identity questions whenever asked.";
+            }
+            if (groqUsage.length && !abort.signal.aborted) {
+              try { await send({type:"groq-usage",samples:groqUsage.splice(0)}); } catch { /* A cancelled stream is already closed. */ }
             }
             // Retain all committed facts; reject over-limit sessions before a new
             // turn instead of silently deleting early qualification answers.

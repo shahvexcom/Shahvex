@@ -1,3 +1,4 @@
+import { groqStructuredReply } from "../gateway/groq-reply.cjs";
 // import {
 //   affirmativeTransferConsent,
 //   customerRequestsHuman,
@@ -1541,12 +1542,16 @@ export function hasCurrentQualification(call: {
     groundedHandoff(steps.data, checks.data, call.conversation_history || [])
   );
 }
-async function requiredHandoffSteps(script: string): Promise<HandoffStep[]> {
+function resultModel(provider: "ollama" | "groq", init: RequestInit, groqKey?: string) {
+  return provider === "groq" ? groqStructuredReply(init, groqKey) : engine(11434, "/api/chat", init);
+}
+
+async function requiredHandoffSteps(script: string, provider: "ollama" | "groq", groqKey?: string): Promise<HandoffStep[]> {
   const source = qualificationSource(script),
-    key = createHash("sha256").update(source).digest("hex"),
+    key = createHash("sha256").update(provider + "\0" + source).digest("hex"),
     cached = checklistCache.get(key);
   if (cached) return cached;
-  const response = await engine(11434, "/api/chat", {
+  const response = await resultModel(provider, {
     method: "POST",
     headers: { "content-type": "application/json" },
     signal: AbortSignal.timeout(30000),
@@ -1565,7 +1570,7 @@ async function requiredHandoffSteps(script: string): Promise<HandoffStep[]> {
         { role: "user", content: source },
       ],
     }),
-  });
+  }, groqKey);
   if (!response.ok) throw Error("Handoff checklist unavailable");
   const body = await response.json();
   if (body.done_reason === "length")
@@ -1797,8 +1802,13 @@ export async function collectVicidialResult(
   callId: string,
   history: Turn[],
   script: string,
+  provider: "ollama" | "groq" = "ollama",
+  agentId?: string,
 ) {
-  const steps = await requiredHandoffSteps(script);
+  const groqKey = provider === "groq" && agentId
+    ? await (await import("./groq-agent-key")).assignedGroqKey(agentId)
+    : undefined;
+  const steps = await requiredHandoffSteps(script, provider, groqKey);
   const modelResultSchema = resultSchema.extend({
     stepChecks: z
       .object(
@@ -1808,7 +1818,7 @@ export async function collectVicidialResult(
       )
       .strict(),
   });
-  const response = await engine(11434, "/api/chat", {
+  const response = await resultModel(provider, {
     method: "POST",
     headers: { "content-type": "application/json" },
     signal: AbortSignal.timeout(30000),
@@ -1827,7 +1837,7 @@ export async function collectVicidialResult(
         { role: "user", content: JSON.stringify({ script, steps, history }) },
       ],
     }),
-  });
+  }, groqKey);
   if (!response.ok) throw Error("Lead result extraction unavailable");
   const body = await response.json();
   if (body.done_reason === "length")

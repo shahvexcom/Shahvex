@@ -15,7 +15,10 @@ class ConversationSilence {
 }
 
 class CustomerSilence {
-  constructor() { this.reset(); }
+  constructor(timeoutMs = 20000) {
+    this.timeoutMs = timeoutMs;
+    this.reset();
+  }
   reset() {
     this.elapsed = 0;
     this.waitingSince = undefined;
@@ -35,7 +38,7 @@ class CustomerSilence {
     }
     this.waitingSince ??= now;
     const elapsed = this.elapsed + now - this.waitingSince;
-    if (elapsed >= 20000) return 'timeout';
+    if (elapsed >= this.timeoutMs) return 'timeout';
     if (elapsed >= 15000 && this.recoveryAttempted && !this.continuationAttempted) {
       this.continuationAttempted = true;
       this.pause(now);

@@ -418,6 +418,12 @@ export function briefAgentOpening(
   return `Hello, this is ${name}${company ? ` from ${company}` : ""}. How are you doing today?`;
 }
 
+export function dialerIntroduction(config: Pick<TestConfig, "name" | "script">) {
+  const { company } = voiceIdentity({ ...config, instructions: "" });
+  const disclosure = /[,;]\s*(an independent (?:service|organization|agency|company) not affiliated with [^.!?\n]+)/i.exec(config.script)?.[1]?.trim();
+  return `Hi there, this is ${config.name}${company ? ` from ${company}` : ""}${company && disclosure ? `, ${disclosure}` : ""}. How are you doing today?`;
+}
+
 export function rephrasedAgentOpening(config: Pick<TestConfig, "name" | "script" | "instructions">) {
   if (!briefAgentOpening(config)) return undefined;
   const {name, company} = voiceIdentity(config);

@@ -5,8 +5,9 @@ import os
 import sys
 import threading
 import wave
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from typing import Literal
 
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
@@ -43,14 +44,52 @@ model = None
 lock = threading.RLock()
 voices = {}
 cached = set()
+DELIVERY_PROMPTS = {
+    'warm': 'Speak with a warm, natural, welcoming tone.',
+    'patient': 'Speak patiently and gently at a natural conversational pace.',
+    'reassuring': 'Speak calmly and reassuringly, with a steady and gentle voice.',
+    'firm': 'Speak with composed firmness and courtesy.',
+    'upbeat': 'Speak with friendly, conversational energy and a subtle smile.',
+    'empathetic': 'Speak with sincere empathy and gentle emphasis.',
+}
 
 
 class Speech(BaseModel):
     text: str = Field(min_length=1, max_length=500)
     voice_id: str
+    delivery: Literal['neutral', 'warm', 'patient', 'reassuring', 'firm', 'upbeat', 'empathetic'] = 'neutral'
 
 
-def pcm(text, voice_id, stopped=None):
+@contextmanager
+def lauren_stream_settings(native, enabled):
+    native.token_hop_len = 12 if enabled else 25
+    if not enabled:
+        yield
+        return
+
+    decoder = native.flow.decoder
+    original_forward = decoder.forward
+    previous_override = decoder.__dict__.get('forward')
+    first_chunk = True
+
+    def forward(*args, **kwargs):
+        nonlocal first_chunk
+        if first_chunk:
+            first_chunk = False
+            kwargs['n_timesteps'] = 5
+        return original_forward(*args, **kwargs)
+
+    decoder.forward = forward
+    try:
+        yield
+    finally:
+        if previous_override is None:
+            del decoder.forward
+        else:
+            decoder.forward = previous_override
+
+
+def pcm(text, voice_id, stopped=None, delivery="neutral"):
     if voice_id not in voices:
         raise HTTPException(404, 'Unknown clone voice')
     with lock, torch.inference_mode():
@@ -61,9 +100,19 @@ def pcm(text, voice_id, stopped=None):
         if cache_id not in cached:
             model.add_zero_shot_spk('You are a helpful assistant.<|endofprompt|>' + voice['reference_transcript'], str(voice_reference_dir(voice_id) / 'reference.wav'), cache_id)
             cached.add(cache_id)
-        model.model.token_hop_len = 25
-        with cancellation_scope(model.model, stopped):
-            for item in model.inference_zero_shot(text, '', '', zero_shot_spk_id=cache_id, stream=True, text_frontend=False):
+        if voice_id == 'lauren' and delivery in DELIVERY_PROMPTS:
+            style_id = cache_id + '_' + delivery
+            if style_id not in model.frontend.spk2info:
+                entry = dict(model.frontend.spk2info[cache_id])
+                prompt = 'You are a helpful assistant. ' + DELIVERY_PROMPTS[delivery] + '<|endofprompt|>'
+                tokens, length = model.frontend._extract_text_token(prompt)
+                entry.update(prompt_text=tokens, prompt_text_len=length)
+                model.frontend.spk2info[style_id] = entry
+            utterance = model.inference_instruct2(text, '', '', zero_shot_spk_id=style_id, stream=True, text_frontend=False)
+        else:
+            utterance = model.inference_zero_shot(text, '', '', zero_shot_spk_id=cache_id, stream=True, text_frontend=False)
+        with lauren_stream_settings(model.model, voice_id == 'lauren' and stopped is not None), cancellation_scope(model.model, stopped):
+            for item in utterance:
                 if stopped is not None and stopped.is_set():
                     break
                 yield item['tts_speech'].detach().cpu().squeeze().clamp(-1, 1).mul(32767).to(torch.int16).numpy().tobytes()
@@ -117,7 +166,7 @@ def catalog():
 async def stream(request: Speech):
     if request.voice_id not in voices:
         raise HTTPException(404, 'Unknown clone voice')
-    return StreamingResponse(threaded_pcm(lambda stopped: pcm(request.text, request.voice_id, stopped), cooperative=True), media_type='application/octet-stream', headers={'X-Audio-Format': 'pcm_s16le', 'X-Sample-Rate': '24000', 'X-Channels': '1', 'Cache-Control': 'no-store'})
+    return StreamingResponse(threaded_pcm(lambda stopped: pcm(request.text, request.voice_id, stopped, request.delivery), cooperative=True), media_type='application/octet-stream', headers={'X-Audio-Format': 'pcm_s16le', 'X-Sample-Rate': '24000', 'X-Channels': '1', 'X-Voice-Delivery': request.delivery if request.voice_id == 'lauren' else 'neutral', 'Cache-Control': 'no-store'})
 
 
 def wav(text, voice_id):

@@ -10,7 +10,7 @@ import { principal } from "./voip-controller";
 import { localBridgeURL } from "./local-monitor-connection";
 import { bridgeSignature } from "./vicidial-bridge";
 
-export async function liveCallListen(portal: "admin" | "bpo", request: Request, local = false) {
+export async function liveCallListen(portal: "admin" | "bpo", request: Request, local = false, agentIds?: string[]) {
   const id = new URL(request.url).searchParams.get("id");
   if (!z.string().uuid().safeParse(id).success) return Response.json({ message: "Invalid call ID." }, { status: 400 });
   try {
@@ -28,7 +28,9 @@ export async function liveCallListen(portal: "admin" | "bpo", request: Request, 
     const session = portal === "bpo" ? await requireApprovedBpo() : await readSession((await cookies()).get(ADMIN_SESSION_COOKIE)?.value);
     if (!session || session.role !== (portal === "bpo" ? "BPO" : "ADMIN")) return Response.json({ message: "Unauthenticated" }, { status: 401 });
     const scope = portal === "bpo" ? "EXISTS(SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=c.agent_id AND b.bpo_id=$2)" : "NOT EXISTS(SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=c.agent_id)";
-    const call = (await (await db()).query(`SELECT v.live_config,v.bridge_secret_ciphertext FROM agent_calls c JOIN agents a ON a.id=c.agent_id JOIN voip_connections v ON v.id=c.voip_connection_id WHERE c.id=$1 AND a.deleted_at IS NULL AND c.status='ANSWERED' AND NOT c.ai_leg_released AND c.telephony_provider IN ('VICIDIAL','AUDIOSOCKET') AND ${scope}`, portal === "bpo" ? [id, session.agentId] : [id])).rows[0];
+    const values: (string | string[] | null)[] = portal === "bpo" ? [id, session.agentId] : [id];
+    const individual = agentIds ? `AND c.agent_id=ANY($${values.push(agentIds)}::text[]) AND NOT c.customer_ended AND COALESCE(c.transfer_status,'') NOT IN ('PREPARING','SUBMITTED','ANSWERED','UNCERTAIN')` : "";
+    const call = (await (await db()).query(`SELECT v.live_config,v.bridge_secret_ciphertext FROM agent_calls c JOIN agents a ON a.id=c.agent_id JOIN voip_connections v ON v.id=c.voip_connection_id WHERE c.id=$1 AND a.deleted_at IS NULL AND c.status='ANSWERED' AND NOT c.ai_leg_released AND c.telephony_provider IN ('VICIDIAL','AUDIOSOCKET') AND ${scope} ${individual}`, values)).rows[0];
     if (!call) return Response.json({ message: "Live call not found." }, { status: 404 });
     const live = vicidialLiveConfig.parse(call.live_config);
     return await liveAudioProxy(live.bridgeUrl, decryptCredential(call.bridge_secret_ciphertext), id!, request);

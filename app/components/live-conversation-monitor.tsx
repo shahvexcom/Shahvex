@@ -83,7 +83,7 @@ function AgentAvatar({ name, url, large = false, live = false }: {name: string; 
   </span>;
 }
 
-export default function LiveConversationMonitor({ portal }: { portal: "admin" | "bpo" }) {
+export default function LiveConversationMonitor({ portal, focusCallId }: { portal: "admin" | "bpo"; focusCallId?: string }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<keyof typeof callFilters>("all");
   const [source, setSource] = useState<"campaign" | "local">("campaign");
@@ -145,13 +145,15 @@ export default function LiveConversationMonitor({ portal }: { portal: "admin" | 
     if (listening?.id === target.id) { listener.current?.stop(); setListening(null); toast("Live listening stopped.",{id:"monitor-listening"}); return; }
     setSelected(target.id);
     listener.current ||= new LiveCallListener();
-    void listener.current.start(`/api/${portal}/live-monitor/${source === "local" ? "local/" : ""}listen?id=${target.id}`, (state, message) => {
+    const endpoint = focusCallId ? `/api/admin/groq-console?view=listen&id=${target.id}` :
+      `/api/${portal}/live-monitor/${source === "local" ? "local/" : ""}listen?id=${target.id}`;
+    void listener.current.start(endpoint, (state, message) => {
       setListening(state === "connecting" || state === "listening" ? {id: target.id, state} : null);
       if(state === "listening")toast.success("Listening live · microphone off",{id:"monitor-listening"});
       if (message) { if (state === "error") toast.error(message,{id:"monitor-listening"}); else toast(message,{id:"monitor-listening"}); }
     });
   }
-  useEffect(() => { setListening(null); return () => listener.current?.stop(false); }, [portal, source]);
+  useEffect(() => { setListening(null); return () => listener.current?.stop(false); }, [portal, source, focusCallId]);
   const [serialQuery, setSerialQuery] = useState("");
   const [serialResult, setSerialResult] = useState<{id:string; recording_serial?:string; serial:string; agent_name:string; detail_url:string|null; download_url:string|null} | null>(null);
   const [serialBusy, setSerialBusy] = useState(false);
@@ -199,7 +201,9 @@ export default function LiveConversationMonitor({ portal }: { portal: "admin" | 
     const controller = new AbortController();
     async function refresh() {
       try {
-        const response = await fetch(`/api/${portal}/live-monitor${source === "local" ? "/local" : ""}`, {
+        const endpoint = focusCallId ? `/api/admin/groq-console?view=call&id=${focusCallId}` :
+          `/api/${portal}/live-monitor${source === "local" ? "/local" : ""}`;
+        const response = await fetch(endpoint, {
           cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
         });
         const data = await response.json();
@@ -223,9 +227,9 @@ export default function LiveConversationMonitor({ portal }: { portal: "admin" | 
     }
     void refresh();
     return () => { stopped = true; clearTimeout(timer); controller.abort(); historyRequest.current?.abort(); historyRequest.current = null; };
-  }, [portal, source]);
+  }, [portal, source, focusCallId]);
   useEffect(() => {
-    if (source !== "campaign" || filter === "live" || !hasMore || historyBusy || historyError) return;
+    if (focusCallId || source !== "campaign" || filter === "live" || !hasMore || historyBusy || historyError) return;
     if (!historyReady) {
       const initial = setTimeout(() => void loadHistory(), 0);
       return () => clearTimeout(initial);
@@ -237,7 +241,7 @@ export default function LiveConversationMonitor({ portal }: { portal: "admin" | 
     }, { root: roster.current, rootMargin: "0px 0px 120px 0px" });
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [source, filter, hasMore, historyBusy, historyError, historyReady, loadHistory]);
+  }, [source, filter, hasMore, historyBusy, historyError, historyReady, loadHistory, focusCallId]);
   const allCalls = useMemo(() => {
     const byId = new Map(calls.map(item => [item.id, item]));
     for (const item of history) {
@@ -261,10 +265,11 @@ export default function LiveConversationMonitor({ portal }: { portal: "admin" | 
   };
   const serialReady = serialResult && (serialResult.download_url || allCalls.some(item => item.id === serialResult.id && item.ai_recording_id));
   const visible = allCalls.filter(item => matchesFilter(item) && [recordingReference(item,source === "local"),item.agent_name,item.lead_name,item.lead_number,item.direct_audio_line,item.vicidial_agent_user,item.external_campaign_id].join(" ").toLowerCase().includes(query.toLowerCase().trim()));
-  const call = visible.find(item => item.id === selected) || visible[0];
+  const call = focusCallId ? calls.find(item => item.id === focusCallId) : visible.find(item => item.id === selected) || visible[0];
+  const handoff = call && ["PREPARING","SUBMITTED","ANSWERED","UNCERTAIN"].includes(call.transfer_status || "");
   useEffect(() => {
-    if (listening && (call?.id !== listening.id || call.status !== "ANSWERED" || call.ai_leg_released)) { listener.current?.stop(); setListening(null); }
-  }, [call?.id, call?.status, call?.ai_leg_released, listening]);
+    if (listening && (call?.id !== listening.id || call.status !== "ANSWERED" || call.ai_leg_released || (focusCallId && (handoff || call.ending_requested || error)))) { listener.current?.stop(); setListening(null); }
+  }, [call?.id, call?.status, call?.ai_leg_released, call?.ending_requested, listening, focusCallId, handoff, error]);
   const liveCount = allCalls.filter(active).length;
   const campaignCount = new Set(calls.map(item => item.external_campaign_id).filter(Boolean)).size;
   const turns: Turn[] = call?.conversation_history?.length ? call.conversation_history
@@ -280,6 +285,29 @@ export default function LiveConversationMonitor({ portal }: { portal: "admin" | 
     if (error) toast.error(error,{id:"monitor-feed",duration:4000}); else toast.dismiss("monitor-feed");
   },[error]);
   const feedStatus = error ? "Reconnecting" : loading ? "Connecting" : nativeUnavailable ? "VICIdial status unavailable" : "Live updates";
+  if (focusCallId) return <div className="conversation-monitor monitor-focused">
+    {error ? <p role="status">{error}</p> : null}
+    {call ? <section className="monitor-conversation" aria-label="Selected live call">
+      <header className="monitor-conversation-title">
+        <AgentAvatar name={call.agent_name} url={call.agent_avatar} />
+        <div><h2>{call.agent_name}</h2><p>{call.lead_number || "Number unavailable"} · {elapsed(call, now)} · {callStatus(call)}</p></div>
+        {call.status === "ANSWERED" && !handoff && !call.ai_leg_released && !call.ending_requested &&
+          <button className="monitor-listen-button" onClick={() => toggleListen(call)}>
+            <FiHeadphones /> {listening ? "Stop listening" : "Listen live"}
+          </button>}
+      </header>
+      {listening && <p className="monitor-listening-status" role="status">{listening.state === "connecting" ? "Connecting…" : "Customer + agent · microphone off"}</p>}
+      <div className="monitor-messages" role="log" aria-label="Agent and customer messages" tabIndex={0}>
+        {turns.filter(turn => turn.role === "assistant" || turn.role === "user").map((turn, index) =>
+          <article key={index} className={turn.role === "assistant" ? "monitor-agent" : "monitor-customer"}>
+            <div className="monitor-speaker">{turn.role === "assistant" && <AgentAvatar name={call.agent_name} url={call.agent_avatar} />}
+              <strong>{turn.role === "assistant" ? call.agent_name : "Customer"}</strong>
+            </div><p>{turn.content}</p>
+          </article>)}
+        {!turns.length && <p>Waiting for transcript.</p>}<div ref={bottom} />
+      </div>
+    </section> : <p>{loading ? "Opening call…" : "This call is unavailable."}</p>}
+  </div>;
   return <main className="conversation-monitor">
     <div className="monitor-shell">
       <header className="monitor-header">

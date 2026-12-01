@@ -2,7 +2,9 @@ import { Pool } from "pg";
 import { recordingSerialSchema } from "./recording-serial-schema";
 import { ensureVoipSchema } from "./voip-schema";
 
-const SCHEMA_VERSION = 37;
+import { groqConsoleSchema } from "./groq-console-schema";
+
+const SCHEMA_VERSION = 45;
 const globalForDb = globalThis as unknown as { pool?: Pool; schemaReady?: Promise<void>; schemaVersion?: number };
 // pg v8 warns for `sslmode=require`; `verify-full` preserves its current
 // behaviour and is the explicit mode required by the upcoming pg release.
@@ -54,6 +56,7 @@ async function ensureSchema() {
   await pool.query("ALTER TABLE agents ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE");
   await pool.query("ALTER TABLE agents ADD COLUMN IF NOT EXISTS email_verification_code VARCHAR(64)");
   await pool.query("ALTER TABLE agents ADD COLUMN IF NOT EXISTS email_verification_expires_at TIMESTAMPTZ");
+  await pool.query("ALTER TABLE agents ADD COLUMN IF NOT EXISTS reply_provider TEXT NOT NULL DEFAULT 'ollama'");
   await pool.query("ALTER TABLE agents ADD COLUMN IF NOT EXISTS admin_role VARCHAR(80) NOT NULL DEFAULT 'SUB_ADMIN'");
   await pool.query("ALTER TABLE agents ADD COLUMN IF NOT EXISTS admin_permissions JSONB NOT NULL DEFAULT '[]'::jsonb");
   await pool.query("ALTER TABLE agents ADD COLUMN IF NOT EXISTS two_factor_enabled BOOLEAN NOT NULL DEFAULT FALSE");
@@ -122,6 +125,7 @@ async function ensureSchema() {
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
   await pool.query(recordingSerialSchema);
+  await pool.query(groqConsoleSchema);
   await pool.query("ALTER TABLE agent_calls ADD COLUMN IF NOT EXISTS telnyx_call_control_id TEXT, ADD COLUMN IF NOT EXISTS telnyx_call_session_id TEXT, ADD COLUMN IF NOT EXISTS telnyx_connection_id TEXT, ADD COLUMN IF NOT EXISTS lead_name TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS lead_number VARCHAR(40) NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS recording_url TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS recording_id TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS summary TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS transcript TEXT NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS answered_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()");
   await pool.query("ALTER TABLE agent_calls ADD COLUMN IF NOT EXISTS recording_size_bytes BIGINT NOT NULL DEFAULT 0");
   await pool.query("ALTER TABLE agent_calls ADD COLUMN IF NOT EXISTS conversation_history JSONB NOT NULL DEFAULT '[]'::jsonb, ADD COLUMN IF NOT EXISTS conversation_busy BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN IF NOT EXISTS conversation_state VARCHAR(30) NOT NULL DEFAULT 'INITIALIZING', ADD COLUMN IF NOT EXISTS current_response_id TEXT, ADD COLUMN IF NOT EXISTS failure_reason TEXT NOT NULL DEFAULT ''");

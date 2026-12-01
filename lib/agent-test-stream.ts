@@ -9,7 +9,7 @@ import { createSpeechRenderer } from "../gateway/speech-text.cjs";
 import { speechBoundary } from "../gateway/speech-boundary.cjs";
 import { createEmotionSelector, expressionCapabilityReply, identityVoiceReply } from "../gateway/voice-emotion.cjs";
 type Engine = (port: number, path: string, init?: RequestInit) => Promise<Response>;
-type Options = { filterSpeech?: (speech: string) => string; onSpeechPcm?: (speech: string) => void; salutation?: string; allowQuestion?: (speech: string) => boolean; answerOnly?: boolean; requirePurpose?: boolean; responsePrefix?: string; allowRephrase?: boolean; openingAudio?: boolean; preparedAudio?: boolean; cacheAudio?: boolean; maxStatementSentences?: number; outbound?: boolean; completedQuestions?: string[]; introducedName?: string; repetitionRetry?: boolean; allowTimePermission?: boolean; customerText?: string; emotionState?: { turn: number; lastTurn?: number; total?: number }; messages: unknown[]; voice: string; signal: AbortSignal; engine: Engine; send: (event: object) => Promise<void>; timing: (stage: string, details?: object) => Promise<void>; onText: (text: string) => void; phraseStreaming?: boolean; fixedSpeech?: string };
+type Options = { cacheRevision?: string; pcmFrameBytes?: number; filterSpeech?: (speech: string) => string; onSpeechPcm?: (speech: string) => void; salutation?: string; allowQuestion?: (speech: string) => boolean; answerOnly?: boolean; requirePurpose?: boolean; responsePrefix?: string; allowRephrase?: boolean; openingAudio?: boolean; preparedAudio?: boolean; cacheAudio?: boolean; maxStatementSentences?: number; outbound?: boolean; completedQuestions?: string[]; introducedName?: string; repetitionRetry?: boolean; allowTimePermission?: boolean; customerText?: string; emotionState?: { turn: number; lastTurn?: number; total?: number }; messages: unknown[]; voice: string; signal: AbortSignal; engine: Engine; send: (event: object) => Promise<void>; timing: (stage: string, details?: object) => Promise<void>; onText: (text: string) => void; phraseStreaming?: boolean; fixedSpeech?: string; continuousFixedSpeech?: boolean };
 
 // Runtime status is never model-authored dialogue, even when copied from history.
 function withoutInterruptionMarkers(text: string) {
@@ -40,7 +40,7 @@ function purposeStatement(text: string) {
 }
 
 /** A single ordered synthesis worker runs independently of the Ollama reader. */
-export async function streamAgentReply({ salutation, allowQuestion, filterSpeech, onSpeechPcm, answerOnly = false, requirePurpose = false, responsePrefix, allowRephrase = false, messages, voice, signal: turnSignal, engine, send, timing, onText, fixedSpeech, customerText, emotionState, allowTimePermission = true, completedQuestions = [], maxStatementSentences, outbound=false, introducedName, repetitionRetry = false, openingAudio = false, preparedAudio = false, cacheAudio = process.env.SHAHVEX_TTS_PCM_CACHE === "1", phraseStreaming = (process.env.SHAHVEX_PHRASE_STREAM ?? process.env.SHAHVEX_TEST_PHRASE_STREAM) === "1" }: Options) {
+export async function streamAgentReply({ salutation, allowQuestion, filterSpeech, onSpeechPcm, answerOnly = false, requirePurpose = false, responsePrefix, allowRephrase = false, messages, voice, signal: turnSignal, engine, send, timing, onText, fixedSpeech, continuousFixedSpeech = false, customerText, emotionState, allowTimePermission = true, completedQuestions = [], maxStatementSentences, outbound=false, introducedName, repetitionRetry = false, openingAudio = false, preparedAudio = false, cacheRevision, pcmFrameBytes = 1920, cacheAudio = process.env.SHAHVEX_TTS_PCM_CACHE === "1", phraseStreaming = (process.env.SHAHVEX_PHRASE_STREAM ?? process.env.SHAHVEX_TEST_PHRASE_STREAM) === "1" }: Options) {
   const speechAbort = new AbortController();
   const signal = AbortSignal.any([turnSignal, speechAbort.signal]);
   const questionAllowed = (speech: string) => !allowQuestion ||
@@ -81,9 +81,38 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
         const item = queue.shift(); space?.(); space = undefined;
         if (!item) { await new Promise<void>(resolve => { wake = resolve; }); continue; }
         const {text, source} = item;
-        let reported = false;
-        const reportPcm = (audible: boolean) => { if (audible && !reported) { reported = true; onSpeechPcm?.(source); } };
         const index = sentenceIndex++;
+        let reported = false;
+        let waitingForVoice = Boolean(cacheRevision && voice === "lauren" && index === 0);
+        const leading: Buffer[] = [];
+        const preRollFrames = Math.max(1, Math.ceil(4800 / pcmFrameBytes));
+        const writePcm = async (frame: Buffer, rate: number) => {
+          await send({ type: "pcm", sampleRate: rate, data: frame.toString("base64") });
+        };
+        const forwardPcm = async (frame: Buffer, rate: number) => {
+          if (waitingForVoice) {
+            let energy = 0;
+            for (let i = 0; i < frame.length; i += 2) energy += frame.readInt16LE(i) ** 2;
+            const meaningful = energy >= (frame.length / 2) * 80 ** 2;
+            if (!meaningful) {
+              leading.push(Buffer.from(frame));
+              if (leading.length > preRollFrames) leading.shift();
+              return false;
+            }
+            waitingForVoice = false;
+            // Keep 100 ms ahead of the first strong frame to preserve soft consonants.
+            for (const initial of leading) await writePcm(initial, rate);
+            await timing("first-audible-pcm");
+            leading.length = 0;
+          }
+          await writePcm(frame, rate);
+          return true;
+        };
+        const reportPcm = (audible: boolean) => {
+          if (!audible || reported) return;
+          reported = true;
+          onSpeechPcm?.(source);
+        };
         const emotion = selectEmotion(text);
         await timing("tts-request-started", { sentenceIndex: index, characters: text.length, ...(emotion !== "neutral" ? { emotion } : {}) });
         // Lissa occasionally returns a valid PCM header followed by only a few
@@ -94,7 +123,8 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
           ? Math.min(700, wordCount * 70) * 48
           : /^how are you doing today[?!.]*$/i.test(text.trim()) ? 3840 : 2;
         for (let attempt = 0; attempt < 3; attempt++) {
-          const cacheKey=audioCache.key({text,voice:voice === "lauren" ? "lauren:reference-flow-v1" : voice,emotion});
+          const version = voice === "lauren" ? "lauren:reference-flow-v1" : voice;
+          const cacheKey = audioCache.key({text,voice:cacheRevision ? `${version}:${cacheRevision}` : version,emotion});
           const cachedPcm=cacheAudio?audioCache.get(cacheKey):undefined;
           const cached=attempt===0 && cachedPcm && cachedPcm.length>=minimumBytes ? cachedPcm : undefined;
           const synthesisSignal = AbortSignal.any([signal, AbortSignal.timeout(25000)]);
@@ -111,11 +141,12 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
             if (bytes > 8_000_000) throw Error("Synthesis exceeds audio safety limit");
             carry = Buffer.concat([carry, chunk]);
             // Forward 40 ms frames instead of waiting for 100 ms of PCM.
-            while (carry.length >= 1920 && bytes >= minimumBytes) {
+            while (carry.length >= pcmFrameBytes && bytes >= minimumBytes) {
               signal.throwIfAborted();
-              for (let i = 0; i < 1920 && !audible; i += 2) if (Math.abs(carry.readInt16LE(i)) > 3) audible = true;
+              for (let i = 0; i < pcmFrameBytes && !audible; i += 2) if (Math.abs(carry.readInt16LE(i)) > 3) audible = true;
               if (firstPCM) { firstPCM = false; await timing("first-pcm-received"); }
-              await send({ type: "pcm", sampleRate: rate, data: carry.subarray(0, 1920).toString("base64") }); reportPcm(audible); carry = carry.subarray(1920);
+              if (await forwardPcm(carry.subarray(0, pcmFrameBytes), rate)) reportPcm(audible);
+              carry = carry.subarray(pcmFrameBytes);
             }
           }
           if (bytes > 0 && bytes < minimumBytes && attempt < 2) {
@@ -128,10 +159,14 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
             signal.throwIfAborted();
             for (let i = 0; i < carry.length && !audible; i += 2) if (Math.abs(carry.readInt16LE(i)) > 3) audible = true;
               if (firstPCM) { firstPCM = false; await timing("first-pcm-received"); }
-            await send({ type: "pcm", sampleRate: rate, data: carry.toString("base64") });
-            reportPcm(audible);
+            if (await forwardPcm(carry, rate)) reportPcm(audible);
           }
           if (!bytes || !audible) throw Error("CosyVoice returned empty or silent audio");
+          if (leading.length) {
+            for (const frame of leading) await writePcm(frame, rate);
+            leading.length = 0;
+            reportPcm(audible);
+          }
           if(cacheAudio&&!cached&&captureBytes<=audioCache.maxEntryBytes){signal.throwIfAborted();audioCache.put(cacheKey,Buffer.concat(captured));}
           await timing("sentence-synthesis-completed", { sentenceIndex: index, audioBytes: bytes });
           break;
@@ -174,6 +209,8 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
       if (openingAudio && voice === "lauren") {
         // One model utterance keeps the introduction and greeting on the same cadence.
         await enqueue(speech.replace(/\.\s+(?=How are you)/i, ", "));
+      } else if (continuousFixedSpeech) {
+        await enqueue(speech);
       } else {
         let remaining=speech;
         let boundary:number;
@@ -251,7 +288,7 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
     await timing("total-synthesis-completed");
     if (!answer.trim() && !repetitionRetry) {
       const retryMessages=(messages as {role:string;content:string}[]).map((m,i)=>i===0&&m.role==='system'?{...m,content:m.content+"\nYour previous response replayed conversation history or contained only an acknowledgment and was not spoken. Answer ONLY the latest customer message. Do not copy earlier assistant statements or customer dialogue. Give a substantive response to the customer and continue the unresolved script step. Continue from the next applicable unanswered script step, respecting branches and refusals. If no questions remain, close or follow the supported consented handoff. Never re-ask these answered questions: "+JSON.stringify(completedQuestions)}:m);
-      await streamAgentReply({salutation,allowQuestion,filterSpeech,onSpeechPcm,answerOnly,requirePurpose,messages:retryMessages,allowRephrase,responsePrefix,voice,signal,engine,send,timing,onText,customerText,emotionState,allowTimePermission,completedQuestions,maxStatementSentences,outbound,introducedName,repetitionRetry:true,phraseStreaming,cacheAudio});
+      await streamAgentReply({salutation,allowQuestion,filterSpeech,onSpeechPcm,answerOnly,requirePurpose,messages:retryMessages,allowRephrase,responsePrefix,voice,signal,engine,send,timing,onText,customerText,emotionState,allowTimePermission,completedQuestions,maxStatementSentences,outbound,introducedName,repetitionRetry:true,phraseStreaming,cacheAudio,cacheRevision,pcmFrameBytes});
     } else if (!answer.trim() && repetitionRetry) {
       const recovery = answerOnly ? "" : recoveryReply(messages);
       if (recovery) await streamAgentReply({salutation,filterSpeech,onSpeechPcm,messages:[],fixedSpeech:recovery,voice,signal,engine,send,timing,onText,customerText,emotionState,phraseStreaming,cacheAudio});

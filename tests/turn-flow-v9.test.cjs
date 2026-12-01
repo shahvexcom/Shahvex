@@ -26,6 +26,26 @@ function fixture({tts, stt, confidence, model, owner='v9-owner',maxSessions=1}={
  const turn=async (body,{ack=true}={})=>{const r=await dispatch('turn',body);assert.equal(r.status,200);const events=(await r.text()).trim().split('\n').filter(Boolean).map(JSON.parse);assert.deepEqual(events.filter(e=>e.type==='error'),[]);if(ack&&events.some(e=>e.type==='pcm'))await dispatch('playback-complete',{completedTurnId:events.find(e=>e.type==='done')?.turnId});return {text:events.filter(e=>e.type==='delta').map(e=>e.text).join(''),id:events.find(e=>e.type==='done')?.turnId,events};};
  return {service,dispatch,turn,async start(first='customer',overrides={}){id=(await(await dispatch('start',{agentId:'v9-agent',requirePlaybackAck:true,config:{...config,first,...overrides}})).json()).id;return service.sessionStore.get(id);},async close(){if(id)await dispatch('stop',{});global.fetch=original;},get models(){return models;},get recognitions(){return recognitions;}};
 }
+test('Groq caller repair immediately returns to the pending script question', async () => {
+ const f = fixture({owner:'vici-groq-repair'});
+ try {
+  const session = await f.start();
+  session.replyProvider = 'groq';
+  await f.turn({text:'Hello.'});
+  assert.match((await f.turn({text:'Are you there?'})).text, /I can hear you.*coverage review/i);
+  await f.turn({text:'Okay.'});
+  for (const [text, expected] of [
+   ['Are you there?', 'I can hear you.'],
+   ["I don't understand what you say.", 'Let me repeat the question.'],
+  ]) {
+   const result = await f.turn({text});
+   assert.equal(result.text, expected + ' ' + q1);
+   assert.ok(result.events.some(event => event.type === 'pcm'));
+  }
+  assert.equal(f.models, 0);
+ } finally { await f.close(); }
+});
+
 test('customer-first is silent, hello starts/restarts the full intro, then goal and one question per acknowledgment without model calls',async()=>{
  const f=fixture();try{
  const session=await f.start();

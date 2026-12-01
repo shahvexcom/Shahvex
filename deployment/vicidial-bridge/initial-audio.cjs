@@ -55,8 +55,8 @@ async function loadSilero(modelPath, ort = require('onnxruntime-node')) {
   };
 }
 
-function initialAudio(connectedAt, score) {
-  const deadline = connectedAt + noCustomerSpeechMs;
+function initialAudio(connectedAt, score, decisionMs = noCustomerSpeechMs) {
+  const deadline = connectedAt + decisionMs;
   let bytes = 0;
   let lastPacketAt = 0;
   let done = false;
@@ -124,7 +124,7 @@ function initialAudio(connectedAt, score) {
       let result = 'preserve';
       if (!bytes) result = 'missing_pcm';
       else if (!speech && !playbackOverlap && uncertainFrames < 2 && !modelUncertain && !running &&
-        audioMs >= noCustomerSpeechMs - 1000 && deadline - lastPacketAt <= 200) result = 'no_speech_timeout';
+        audioMs >= decisionMs - 1000 && deadline - lastPacketAt <= 200) result = 'no_speech_timeout';
       queued = Buffer.alloc(0);
       return { result, audioMs, decisionDelayMs: now - deadline, speech, modelUncertain, maxProbability };
     },

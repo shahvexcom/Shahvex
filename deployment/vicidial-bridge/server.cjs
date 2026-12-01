@@ -1,5 +1,6 @@
 'use strict';
 const {initialAudio,hasSpeech,noCustomerSpeechMs}=require('./initial-audio.cjs');
+const {statedAge,qualificationRepair}=require('../../gateway/dialer-qualification.cjs');
 const {isVoicemailGreeting}=require('../../gateway/voicemail-detection.cjs');
 // Install beside Asterisk (or behind a private VPN). AudioSocket stays private.
 const {createCallAnswer}=require('./call-answer.cjs');
@@ -7,7 +8,7 @@ const {CustomerSilence}=require('../../gateway/conversation-silence.cjs');
 const {OpeningResponseTimeout}=require('../../gateway/opening-response-timeout.cjs');
 
 const {asksToWait,interruptionKind,isGreetingOnly}=require('../../gateway/conversation-flow.cjs');
-const {FLOW_REVISION,isListeningSignal}=require('../../gateway/conversation-resume.cjs');
+const {FLOW_REVISION,isListeningSignal,isWellbeingReply}=require('../../gateway/conversation-resume.cjs');
 const {isDirectedAbuse,explicitlyEndsCall}=require('../../gateway/customer-conduct.cjs');
 const {isCustomerQuestion}=require('../../gateway/conversation-recovery.cjs');
 const {isTransferOffer,affirmativeTransferConsent,withdrawsHumanRequest,customerRequestsHuman}=require('../../gateway/handoff-intent.cjs');
@@ -18,6 +19,13 @@ const {createAiRecording,recoverAiRecording}=require('./ai-recording.cjs');
 const {publish:publishListeners,closeListeners}=require('./live-listeners.cjs');
 const {createTelephoneDownsampler}=require('./audio-quality.cjs');
 const {configureSpeech,suppressNoise,measureSpeech,speechDecision}=require('./input-speech.cjs');
+const {classifyIntroductionAudio,recordPlayback}=require('./introduction-echo.cjs');
+const {groqDialerRoutes}=require('../../gateway/dialer-reply-provider.cjs');
+const groqIntroductionLines=new Map(groqDialerRoutes.map(({prefix,remoteUser})=>[prefix,remoteUser]));
+const groqSilenceDeadlineMs=10000;
+const laurenEndpointMs=220;
+const laurenPlaybackBufferFrames=2;
+const isHello=text=>/^hello[.!?]*$/i.test(String(text||'').trim());
 const speechPreRollBytes=300*16;
 const bargeInVoicedMs=200;
 const speechHangoverMs=200;
@@ -41,7 +49,7 @@ const answerDetection = reason => reason === 'call_answer_detection';
 const nativeDeadline = reason => reason === 'script_duration_limit' || reason === 'initial_no_speech_timeout' || reason === 'no_customer_speech_deadline';
 const requiresNativeConfirmation = reason => nativeDeadline(reason) || answerDetection(reason) || reason === 'abusive_language';
 
-function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logger=console.error,maxCalls=10,testOnly=false,allowUnregisteredManualAudio=false,localMonitor,resolveRegistration,playbackBufferMs=120,speech,onCapacityChange,createSpeechScorer,enforceInitialSilence=false,callAnswerOptions}={}){
+function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetchImpl=fetch,logger=console.error,maxCalls=10,testOnly=false,allowUnregisteredManualAudio=false,localMonitor,resolveRegistration,playbackBufferMs=120,speech,onCapacityChange,createSpeechScorer,enforceInitialSilence=false,callAnswerOptions}={}){
   if(enforceInitialSilence&&typeof createSpeechScorer!=='function')throw Error('Initial silence enforcement requires Silero');
   if(!Number.isInteger(playbackBufferMs)||playbackBufferMs<0||playbackBufferMs>500)throw Error('Configure playback buffering between 0 and 500 ms');
   const speechConfig=configureSpeech(speech);
@@ -52,16 +60,26 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
   const playbackHighWaterFrames=250;
   if(!Number.isInteger(maxCalls)||maxCalls<1||maxCalls>10000)throw Error('Configure a valid bridge concurrent-call capacity');
   const site=new URL(siteUrl);if(site.protocol!=='https:'||site.username||site.password||site.pathname!=='/'||!secret||secret.length<32)throw Error('Configure HTTPS site URL, connection UUID and a secret of at least 32 characters');
+  const scopedPrefixes=new Map(),scopedUsers=new Map();
+  for(const route of sharedRoutes){
+    if(!/^[a-f0-9-]{36}$/.test(route.connectionId)||route.connectionId===connectionId||
+       !/^[a-f0-9]{4}$/.test(route.prefix)||!/^[\w-]{2,20}$/.test(route.remoteUser)||
+       scopedPrefixes.has(route.prefix)||scopedUsers.has(route.remoteUser)||groqIntroductionLines.has(route.prefix))
+      throw Error('Invalid shared bridge route');
+    scopedPrefixes.set(route.prefix,route);scopedUsers.set(route.remoteUser,route);
+  }
+  const connectionIds=[connectionId,...new Set(sharedRoutes.map(route=>route.connectionId))];
+  const connectionForUser=user=>scopedUsers.get(user)?.connectionId??connectionId;
   fs.mkdirSync(spoolDir,{recursive:true});const prepared=new Map(),registered=new Map(),calls=new Map(),startingCalls=new Set(),recentSpeech=[];
   const callAnswer=callAnswerOptions&&createCallAnswer({spoolDir,...callAnswerOptions});
-  for(const name of fs.readdirSync(spoolDir).filter(n=>/^[\w-]+\.prepare\.json$/.test(n))){try{const value=JSON.parse(fs.readFileSync(path.join(spoolDir,name),'utf8'));if(value.connectionId===connectionId)prepared.set(value.remoteUser,value);}catch{/* Invalid saved mapping is not used. */}}
+  for(const name of fs.readdirSync(spoolDir).filter(n=>/^[\w-]+\.prepare\.json$/.test(n))){try{const value=JSON.parse(fs.readFileSync(path.join(spoolDir,name),'utf8'));if(value.connectionId===connectionForUser(value.remoteUser))prepared.set(value.remoteUser,value);}catch{/* Invalid saved mapping is not used. */}}
   const recordingDir=path.join(spoolDir,'recordings');
   const audioSockets=new Set(), audioIds=new Map();
   const endpoint=new URL('/api/telephony/vicidial',site);
-  async function callback(value,signal){const body=Buffer.from(JSON.stringify(value)),time=String(Date.now());return fetchImpl(endpoint,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(125000)]):AbortSignal.timeout(125000),headers:{'content-type':'application/json','x-shahvex-connection':connectionId,'x-shahvex-timestamp':time,'x-shahvex-signature':signature(secret,time,'POST',endpoint.pathname,body)},body});}
+  async function callback({bridgeConnectionId=connectionId,...value},signal){const body=Buffer.from(JSON.stringify(value)),time=String(Date.now());return fetchImpl(endpoint,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(125000)]):AbortSignal.timeout(125000),headers:{'content-type':'application/json','x-shahvex-connection':bridgeConnectionId,'x-shahvex-timestamp':time,'x-shahvex-signature':signature(secret,time,'POST',endpoint.pathname,body)},body});}
   function persistEvent(value){fs.writeFileSync(path.join(spoolDir,`${value.eventId}.event.json`),JSON.stringify(value),{mode:0o600});}
   for(const name of fs.readdirSync(spoolDir).filter(n=>/^[a-f0-9-]+\.call\.json$/.test(n))){
-    try{const previous=JSON.parse(fs.readFileSync(path.join(spoolDir,name),'utf8'));const recording=recoverAiRecording(recordingDir,name.replace('.call.json',''));if(recording)persistEvent({action:'recording',eventId:crypto.randomUUID(),externalCallId:previous.externalCallId,callId:previous.callId,aiRecordingId:recording.id,recordingSize:recording.bytes});persistEvent({action:'recover',eventId:crypto.randomUUID(),externalCallId:previous.externalCallId,callId:previous.callId,endInitiation:{reason:'audio_bridge_failure',decidedAt:new Date().toISOString(),evidence:'bridge_session_lost'}});fs.unlinkSync(path.join(spoolDir,name));}catch{logger('Active call recovery metadata could not be read');}
+    try{const previous=JSON.parse(fs.readFileSync(path.join(spoolDir,name),'utf8'));const recording=recoverAiRecording(recordingDir,name.replace('.call.json',''));if(recording)persistEvent({action:'recording',eventId:crypto.randomUUID(),externalCallId:previous.externalCallId,callId:previous.callId,bridgeConnectionId:previous.bridgeConnectionId,aiRecordingId:recording.id,recordingSize:recording.bytes});persistEvent({action:'recover',eventId:crypto.randomUUID(),externalCallId:previous.externalCallId,callId:previous.callId,bridgeConnectionId:previous.bridgeConnectionId,endInitiation:{reason:'audio_bridge_failure',decidedAt:new Date().toISOString(),evidence:'bridge_session_lost'}});fs.unlinkSync(path.join(spoolDir,name));}catch{logger('Active call recovery metadata could not be read');}
   }
   const retryStates=new Map(),pendingSync=new Map(),confirmationTimers=new Set();let backgroundRetryAt=0,shuttingDown=false;
   const terminal=action=>['ended','recover','customer-ended','human-answered','hangup'].includes(action);
@@ -155,7 +173,19 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
   }
   function event(c,action,extra={},scheduled=false){
     if(action==='retry-sync'){c.syncWanted=true;if(deliveringCalls.has(c.externalCallId)){if(!scheduled)c.syncDirty=true;scheduleSync(c);return;}}
-    const value=action==='retry-sync'&&pendingSync.get(c.externalCallId)||{action,eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId,...extra};if(action==='retry-sync')pendingSync.set(c.externalCallId,value);persistEvent(value);
+    const value=action==='retry-sync'&&pendingSync.get(c.externalCallId)||{action,eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId,bridgeConnectionId:c.bridgeConnectionId,...extra};if(action==='retry-sync')pendingSync.set(c.externalCallId,value);persistEvent(value);
+    // A peer can close the AudioSocket before VICIdial publishes its hangup.
+    // Keep the event durable and allow native readback to settle before cleanup.
+    if(!testOnly&&action==='ended'&&extra.endInitiation?.evidence==='audio_socket_closed'){
+      retryStates.set(value.eventId,{attempts:0,next:Date.now()+450});
+      const timer=setTimeout(()=>{
+        confirmationTimers.delete(timer);
+        void deliverEvent(value,path.join(spoolDir,`${value.eventId}.event.json`),true);
+      },450);
+      confirmationTimers.add(timer);timer.unref();
+      logger(`Audio socket closed for call ${c.callId}; waiting for native hangup state`);
+      return;
+    }
     if(independent(action)||action==='retry-sync'){void deliverEvent(value,path.join(spoolDir,`${value.eventId}.event.json`),independent(action));if(action==='retry-sync')scheduleSync(c);}else void flushEvents();
   }
   function finishRecording(c,closeMonitor=true){
@@ -183,7 +213,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
     try{
       let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;if(size>32000)return reply(413,{error:'Too large'});chunks.push(chunk);}const raw=Buffer.concat(chunks);
       if(!signed(secret,req,raw))return reply(401,{error:'Unauthorized'});
-      if(req.method==='GET'&&req.url==='/health')return reply(200,{protocol:'shahvex-vicidial-v1',callCleanupRevision:1,audioLinkRevision:2,flowRevision:FLOW_REVISION,noCustomerSpeechDeadlineRevision:2,noCustomerSpeechDeadlineMs:noCustomerSpeechMs,scriptDurationDeadlineRevision:1,semanticTurnCompletion:false,candidatePauseMs:endOfSpeechMs,audioSocket:audio.listening,sharedTester:true,aiOnlyRecording:true,humanAnswerEvents:true,maxCalls,activeCalls:calls.size,audioConnections:audioSockets.size,startingCalls:startingCalls.size,testOnly,recentSpeech:recentSpeech.slice(-5),streams:[...calls.values()].map(c=>({callId:c.callId,prefix:c.uuid.slice(0,4),voiceFlowRevision:c.voiceFlowRevision||"missing",speechProbeFailures:c.speechProbeFailures||0,speechFallbacks:0,lastSpeechIssue:c.lastSpeechIssue||null,inputPcmBytes:c.inputPcmBytes||0,outputPcmBytes:c.outputPcmBytes||0,inputVoicedMs:c.inputVoicedMs||0,underruns:c.underruns||0,backpressureTicks:c.backpressureTicks||0,lateTicks:c.lateTicks||0,interruptions:c.interruptions||0,admissionMs:c.admissionMs,firstOutputMs:c.firstOutputMs}))});
+      if(req.method==='GET'&&req.url==='/health')return reply(200,{protocol:'shahvex-vicidial-v1',callCleanupRevision:1,audioLinkRevision:2,introductionEchoRevision:1,groqPilotRevision:4,flowRevision:FLOW_REVISION,noCustomerSpeechDeadlineRevision:2,noCustomerSpeechDeadlineMs:noCustomerSpeechMs,groqSilenceDeadlineMs,scriptDurationDeadlineRevision:1,semanticTurnCompletion:false,candidatePauseMs:endOfSpeechMs,audioSocket:audio.listening,sharedTester:true,aiOnlyRecording:true,humanAnswerEvents:true,maxCalls,activeCalls:calls.size,audioConnections:audioSockets.size,startingCalls:startingCalls.size,testOnly,recentSpeech:recentSpeech.slice(-5),streams:[...calls.values()].map(c=>({callId:c.callId,prefix:c.uuid.slice(0,4),voiceFlowRevision:c.voiceFlowRevision||"missing",speechProbeFailures:c.speechProbeFailures||0,speechFallbacks:0,lastSpeechIssue:c.lastSpeechIssue||null,inputPcmBytes:c.inputPcmBytes||0,outputPcmBytes:c.outputPcmBytes||0,inputVoicedMs:c.inputVoicedMs||0,underruns:c.underruns||0,backpressureTicks:c.backpressureTicks||0,lateTicks:c.lateTicks||0,interruptions:c.interruptions||0,admissionMs:c.admissionMs,firstOutputMs:c.firstOutputMs}))});
       if(req.method==='POST'&&req.url==='/capacity'){
         let limit;try{limit=JSON.parse(raw.toString()).limit;}catch{return reply(400,{error:'Invalid capacity'});}
         if(!Number.isInteger(limit)||limit<1||limit>300)return reply(400,{error:'Choose 1-300 concurrent calls'});
@@ -217,7 +247,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       }
       const value=JSON.parse(raw.toString());
       if(req.method==='POST'&&req.url==='/prepare'){
-        if(value.connectionId!==connectionId||!/^[\w-]{2,20}$/.test(value.remoteUser||''))return reply(400,{error:'Invalid remote user'});
+        if(value.connectionId!==connectionForUser(value.remoteUser)||!/^[\w-]{2,20}$/.test(value.remoteUser||''))return reply(400,{error:'Invalid remote user'});
         prepared.set(value.remoteUser,value);fs.writeFileSync(path.join(spoolDir,`${value.remoteUser}.prepare.json`),JSON.stringify(value),{mode:0o600});return reply(200,{accepted:true});
       }
       if(req.method==='POST'&&req.url==='/register'){
@@ -238,7 +268,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         const savedFile=path.join(spoolDir,`${value.externalCallId}.handoff.json`);
         const mapping=active||(fs.existsSync(savedFile)?JSON.parse(fs.readFileSync(savedFile,'utf8')):null);
         if(!mapping)return reply(409,{error:'No matching handoff'});
-        const eventValue={action:value.action,eventId:value.eventId||crypto.randomUUID(),externalCallId:mapping.externalCallId,callId:mapping.callId,...(value.humanUser?{humanUser:value.humanUser}:{})};
+        const eventValue={action:value.action,eventId:value.eventId||crypto.randomUUID(),externalCallId:mapping.externalCallId,callId:mapping.callId,bridgeConnectionId:mapping.bridgeConnectionId,...(value.humanUser?{humanUser:value.humanUser}:{})};
         if(!/^[a-f0-9-]{36}$/.test(eventValue.eventId))return reply(400,{error:'Invalid event ID'});
         persistEvent(eventValue);
         const file=path.join(spoolDir,`${eventValue.eventId}.event.json`);
@@ -285,6 +315,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
     let pending=Buffer.alloc(0),c,claimedUuid,initializing=false,closing=false,remoteHangup=false,writing=false,lastTick=Date.now();
     const admissionAbort=new AbortController();
     let admissionStage='audio_uuid',writeStartedAt;
+    let bridgeConnectionId=connectionId;
+    const socketCallback=(value,signal)=>callback({...value,bridgeConnectionId},signal);
     const admissionTimeout=setTimeout(()=>{
       logger(`Audio lifecycle failure: ${admissionStage} deadline`);
       admissionAbort.abort();
@@ -300,14 +332,16 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         c.backpressureTicks=(c.backpressureTicks||0)+1;
         if(tick-writeStartedAt>=5000&&!c.ending&&!c.transferred&&!c.handoffPending&&!c.prepareRequested){void endCustomerCall(true,'audio_bridge_failure','socket_write_timeout');return;}
       }
-      if(c.lastInputAt!==undefined&&tick-c.lastInputAt>=endOfSpeechMs){
+      if(c.lastInputAt!==undefined&&tick-c.lastInputAt>=(c.conversationEndpointMs??endOfSpeechMs)){
         if(c.frames.length)finishUtterance(true);
         else if(c.voiceFrames)discardSpeechOnset();
         c.preRoll=[];
       }
       const input=c.captureInput.subarray(0,320);c.captureInput=c.captureInput.subarray(Math.min(320,c.captureInput.length));
-      if(!c.playbackReady&&c.queue.length&&(c.queue.length>=((c.openingTurn||c.introductionTurn)&&!c.turnWrittenBytes?2:bufferFrames)||c.synthesisDone))c.playbackReady=true;
-      if(c.playbackReady&&!c.queue.length&&c.processing&&!c.synthesisDone){c.underruns=(c.underruns||0)+1;c.playbackReady=false;}
+      const startFrames=c.conversationEndpointMs && c.hasCompletedSpeech ? Math.min(bufferFrames,laurenPlaybackBufferFrames) : bufferFrames;
+      const resumeFrames=c.refillingPlayback?bufferFrames*2:startFrames;
+      if(!c.playbackReady&&c.queue.length&&(c.queue.length>=((c.openingTurn||c.introductionTurn)&&!c.turnWrittenBytes?2:resumeFrames)||c.synthesisDone))c.playbackReady=true;
+      if(c.playbackReady&&!c.queue.length&&c.processing&&!c.synthesisDone){c.underruns=(c.underruns||0)+1;c.playbackReady=false;c.refillingPlayback=true;}
       // A provisional pause retains the queue and its read position until final STT.
       const frame=!c.ending&&!c.hold&&!c.handoffPending&&c.priorityPauseEpoch!==c.epoch&&!writing&&c.playbackReady&&c.queue.length?c.queue.shift():Buffer.alloc(0);
       publishListeners(c,input,frame);
@@ -323,7 +357,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       if(c.openingTurn)c.openingResponse.output(Date.now());
       if(c.handoffAnnouncement)c.handoffPlaybackStarted=true;
       const epoch=c.epoch;
-      if(c.turnTiming?.epoch===epoch&&!c.turnTiming.firstWriteAt){
+      if(c.turnTiming?.epoch===epoch&&!c.turnTiming.firstWriteAt&&
+         suppressNoise(frame,{gateDbfs:-50},true).voiced){
         const measurement=c.turnTiming;
         measurement.firstWriteAt=tick;
         logger(`Voice latency call ${c.callId} turn ${measurement.turnId}: ${JSON.stringify({
@@ -331,6 +366,9 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
           endpointingMs:measurement.endpointAt-measurement.speechEndAt,
           recognitionQueueMs:measurement.probeAt-measurement.endpointAt,
           recognitionMs:measurement.recognizedAt-measurement.probeAt,
+          parakeetMs:measurement.parakeetMs,
+          parakeetResultMs:measurement.parakeetResultAt-measurement.speechEndAt,
+          bridgeAcceptanceMs:measurement.recognizedAt-measurement.speechEndAt,
           dispatchMs:measurement.dispatchedAt-measurement.recognizedAt,
           ...(measurement.firstPcmAt!==undefined?{
             dispatchToBridgePcmMs:measurement.firstPcmAt-measurement.dispatchedAt,
@@ -341,6 +379,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       }
       writing=true;c.writing=true;writeStartedAt=tick;
       c.lastOutputAt=tick;c.answerDetector?.playback();
+      if(c.introductionPlayback&&(c.openingTurn||c.introductionTurn))
+        recordPlayback(c.introductionPlayback,frame,tick);
       socket.write(packet(0x10,frame),error=>{
         writing=false;c.writing=false;
         if(error){c.playbackReported=true;socket.destroy();return;}
@@ -350,7 +390,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       });
     },20);timer.unref();
     function reportPlayback(){
-      if(c.priorityPauseEpoch!==c.epoch&&c.renderedThisTurn&&c.synthesisDone&&!c.processing&&!c.queue.length&&!writing&&!c.playbackReported&&!c.closed&&!c.ending&&!c.transferred&&!c.handoffPending&&c.lastVoiceTurnId){
+      if(c.priorityPauseEpoch!==c.epoch&&(c.renderedThisTurn||c.immediateHandoff===c.lastVoiceTurnId)&&c.synthesisDone&&!c.processing&&!c.queue.length&&!writing&&!c.playbackReported&&!c.closed&&!c.ending&&!c.transferred&&!c.handoffPending&&c.lastVoiceTurnId){
         if(c.handoffAnnouncement&&(c.frames.length||c.recognizing))return;
         c.playbackReported=true;
         c.completedTurnId=c.lastVoiceTurnId;
@@ -378,6 +418,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       reportPlayback();
       const completedTurnId=c.completedTurnId;
       c.outputCarry=Buffer.alloc(0);c.turnWrittenBytes=0;
+      c.refillingPlayback=false;
       const epoch=++c.epoch;c.controller?.abort();const abort=new AbortController();c.controller=abort;c.processing=true;c.playbackReady=false;c.synthesisDone=false;c.playbackReported=false;c.renderedThisTurn=false;c.lastVoiceTurnId=undefined;c.turnText='';c.afterPlaybackReply=undefined;c.openingTurn=payload.opening===true;c.introductionTurn=false;
       c.turnTiming=recognition?{...recognition,epoch,stages:{}}:undefined;
       if(payload.text?.trim())c.openingResponse.response();
@@ -387,8 +428,16 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         workerTimeout=setTimeout(()=>{
           if(c.epoch!==epoch||abort.signal.aborted||closing)return;
           if(c.prepareRequested||c.handoffPending||c.transferred||c.hold){abort.abort();return;}
+          if(c.introductionPlayback&&!sourceBytes&&!payload.retryFailedSpeech&&!c.handoffAnnouncement){
+            c.workerFailureAt=Date.now()+27000;
+            c.workerRetryPending=true;
+            c.playbackReported=true;
+            logger(`Voice output stalled before PCM for call ${c.callId} turn ${requestedTurnId}`);
+            abort.abort();
+            return;
+          }
           void endCustomerCall(true,'audio_bridge_failure',sourceBytes?'worker_pcm_stalled':'worker_no_pcm');
-        },30000);
+        },c.introductionPlayback&&!sourceBytes ? 8000 : 30000);
         workerTimeout.unref();
       };
       watchWorker();
@@ -401,7 +450,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
             c.turnTiming.turnId=requestedTurnId;
             c.turnTiming.dispatchedAt??=Date.now();
           }
-          response=await callback({action:'turn',eventId:requestedTurnId,externalCallId:c.externalCallId,callId:c.callId,completedTurnId,...payload},abort.signal);
+          response=await socketCallback({action:'turn',eventId:requestedTurnId,externalCallId:c.externalCallId,callId:c.callId,completedTurnId,...payload},abort.signal);
           if(response.status!==409)break;
           const state=await response.json().catch(()=>({}));
           // Rejected admissions have their own event records. Retry with a
@@ -425,13 +474,14 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         let text='';const downsampler=createTelephoneDownsampler(),decoder=new TextDecoder();
         const consume=line=>{if(!line.trim()||c.ending||c.closed||c.epoch!==epoch)return;const e=JSON.parse(line);if(e.type==='error')throw Error('Shared voice engine error');if(e.type==='timing'&&e.stage==='flow-ready'){if(c.voiceFlowRevision!==e.revision)logger('Active call voice flow revision: '+String(e.revision||'missing'));c.voiceFlowRevision=e.revision;}
           if(e.type==='timing'&&e.turnId===requestedTurnId&&c.turnTiming?.epoch===epoch&&
-             ['first-speakable-phrase','first-complete-sentence','first-pcm-received'].includes(e.stage)){
+             ['llm-first-token','first-speakable-phrase','first-complete-sentence','first-pcm-received','first-audible-pcm'].includes(e.stage)){
             c.turnTiming.stages[e.stage]=Date.now()-c.turnTiming.speechEndAt;
           }
+          if(e.type==='strict-script')c.strictScript=true;
           if(e.type==='introduction'&&e.turnId===requestedTurnId)c.introductionTurn=true;
           if(e.type==='end-offer'&&e.turnId===requestedTurnId)c.endOfferTurn=e.turnId;
           if(e.type==='handoff-announcement'&&e.turnId===requestedTurnId){
-            c.handoffAnnouncement=e.turnId;c.priorityPauseEpoch=undefined;
+            c.handoffAnnouncement=e.turnId;c.immediateHandoff=e.immediate===true?e.turnId:undefined;c.priorityPauseEpoch=undefined;
             c.handoffPlaybackStarted=false;
           }
           if(e.type==='pcm'){
@@ -458,6 +508,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
               return;
             }
             if(e.reason==='no_response'&&c.answerDetector?.ownsSilence)return;
+            if(e.reason==='groq_rate_limit'&&e.immediate===true){void endCustomerCall(true,'groq_rate_limit');return;}
             if(e.immediate===true){void endCustomerCall(e.reason!=='abusive_language',e.reason==='abusive_language'?'abusive_language':'customer_request');return;}
             c.endAfterPlayback=true;c.noResponseEnding=e.reason==='no_response';
           }
@@ -493,7 +544,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
           logger(`Voice output failed call ${c.callId} turn ${requestedTurnId} epoch ${epoch}: ${sourceBytes} source PCM bytes, ${c.turnWrittenBytes} written`);
           c.workerFailureAt??=Date.now()+30000;
           if(admissionExhausted&&payload.text&&!retryingAdmission)c.rejectedAdmission={payload,recognition,epoch};
-          c.workerRetryPending=admissionExhausted?Boolean(c.rejectedAdmission):!payload.retryFailedSpeech;
+          c.workerRetryPending=admissionExhausted?Boolean(c.rejectedAdmission):!payload.retryFailedSpeech&&!c.turnWrittenBytes;
         }
       }finally{
         clearTimeout(workerTimeout);
@@ -504,6 +555,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       }
     }
     async function initialize(uuid){
+      const sharedRoute=scopedPrefixes.get(uuid.slice(0,4));
+      bridgeConnectionId=sharedRoute?.connectionId??connectionId;
       if(audioIds.has(uuid))throw Error('Audio UUID already connected');
       audioIds.set(uuid,null);claimedUuid=uuid;
       const takeRegistration=()=>{
@@ -523,11 +576,11 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         let resolved;
         for(let attempt=0;attempt<4&&!closing;attempt++){
           if(resolveRegistration){
-            try{resolved=await resolveRegistration(uuid,admissionAbort.signal);}
+            try{resolved=await resolveRegistration(uuid,admissionAbort.signal,bridgeConnectionId);}
             catch(error){metadata=takeRegistration();if(!metadata&&!closing)throw error;}
           }
           else {
-            const reply=await callback({action:'resolve-prefix',eventId:crypto.randomUUID(),externalCallId:'direct-'+uuid.replaceAll('-',''),audioUuid:uuid},admissionAbort.signal);
+            const reply=await socketCallback({action:'resolve-prefix',eventId:crypto.randomUUID(),externalCallId:'direct-'+uuid.replaceAll('-',''),audioUuid:uuid},admissionAbort.signal);
             if(reply.ok)resolved=await reply.json();
             else {
               const state=await reply.json().catch(()=>({}));
@@ -542,6 +595,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       }
       if(closing)return;
       if(!metadata||metadata.expires<Date.now())throw Error('Unregistered AudioSocket call');
+      if(connectionForUser(metadata.agentUser)!==bridgeConnectionId||
+         sharedRoute&&metadata.agentUser!==sharedRoute.remoteUser)throw Error('Audio line belongs to another bridge connection');
       registered.delete(uuid);
       audioIds.set(uuid,metadata);
       // One AudioSocket leg per admitted call, including across bridge restarts.
@@ -553,27 +608,37 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       admissionStage='assignment';
       let response,data;
       for(let attempt=0;;attempt++){
-        try{response=await callback(admission,admissionAbort.signal);}catch(error){if(attempt>=2||closing)throw error;await delay(250*(attempt+1));continue;}
+        try{response=await socketCallback(admission,admissionAbort.signal);}catch(error){if(attempt>=2||closing)throw error;await delay(250*(attempt+1));continue;}
         data=await response.json().catch(()=>({}));
         const retryable=!data.callId&&(response.status>=500||response.status===429||
           (response.status===409&&data.retryable===true));
         if(!retryable||attempt>=2||closing)break;
         await delay(250*(attempt+1));
       }
-      if(!response.ok){if(data.callId)persistEvent({action:'recover',eventId:crypto.randomUUID(),externalCallId:metadata.externalCallId,callId:data.callId});throw Error('Answered call was not accepted');}
+      if(!response.ok){if(data.callId)persistEvent({action:'recover',eventId:crypto.randomUUID(),externalCallId:metadata.externalCallId,callId:data.callId,bridgeConnectionId});throw Error('Answered call was not accepted');}
       if(!data.callId||data.status==='FAILED'||data.status==='COMPLETED')throw Error('Call unavailable');
-      fs.writeFileSync(path.join(spoolDir,`${metadata.externalCallId}.handoff.json`),JSON.stringify({callId:data.callId,externalCallId:metadata.externalCallId}),{mode:0o600});
-      c={...metadata,socket,callId:data.callId,admissionMs:Date.now()-acceptedAt,queue:[],outputCarry:Buffer.alloc(0),frames:[],pre:[],preRoll:[],voiceFrames:0,silent:0,started:Date.now(),lastSpeech:Date.now(),silenceClock:new CustomerSilence(),openingResponse:new OpeningResponseTimeout(30000),processing:false,hold:false,epoch:0,captureInput:Buffer.alloc(0),recorder:createAiRecording(recordingDir,uuid)};calls.set(uuid,c);
+      fs.writeFileSync(path.join(spoolDir,`${metadata.externalCallId}.handoff.json`),JSON.stringify({callId:data.callId,externalCallId:metadata.externalCallId,bridgeConnectionId}),{mode:0o600});
+      c={...metadata,bridgeConnectionId,socket,callId:data.callId,admissionMs:Date.now()-acceptedAt,queue:[],outputCarry:Buffer.alloc(0),frames:[],pre:[],preRoll:[],voiceFrames:0,silent:0,started:Date.now(),lastSpeech:Date.now(),silenceClock:new CustomerSilence(),openingResponse:new OpeningResponseTimeout(30000),processing:false,hold:false,epoch:0,captureInput:Buffer.alloc(0),recorder:createAiRecording(recordingDir,uuid)};calls.set(uuid,c);
+      const configuredSilenceMs=Number.isInteger(data.silenceSeconds)&&data.silenceSeconds>=1&&data.silenceSeconds<=600
+        ? data.silenceSeconds*1000 : undefined;
+      c.customerSilenceMs=configuredSilenceMs;
+      if(sharedRoute||groqIntroductionLines.get(uuid.slice(0,4))===metadata.agentUser){
+        c.introductionPlayback=[];
+        c.conversationEndpointMs=Math.min(endOfSpeechMs,laurenEndpointMs);
+        c.silenceClock=new CustomerSilence(configuredSilenceMs??groqSilenceDeadlineMs);
+      }
+      if(!c.introductionPlayback&&configuredSilenceMs)c.silenceClock=new CustomerSilence(configuredSilenceMs);
       const connected = Date.parse(data.connectedAt);
       c.noCustomerSpeechOrigin = Number.isFinite(connected) ? Math.min(Date.now(), connected) : c.started;
       c.noCustomerSpeechOriginSource = Number.isFinite(connected) ? 'connected_at' : 'media_admission';
       c.resumeAfterHandoffFailure=()=>void turn({handoffFailed:true});
       if(closing){callAnswer?.recordUnavailable(c.callId,c.noCustomerSpeechOrigin,'call_closed_before_media_ready');finishRecording(c);event(c,'ended',{durationSeconds:0});calls.delete(uuid);return;}
-      fs.writeFileSync(path.join(spoolDir,`${uuid}.call.json`),JSON.stringify({callId:c.callId,externalCallId:c.externalCallId,agentUser:c.agentUser}),{mode:0o600});
-      if(createSpeechScorer)c.initialAudio=initialAudio(c.noCustomerSpeechOrigin,createSpeechScorer());
+      fs.writeFileSync(path.join(spoolDir,`${uuid}.call.json`),JSON.stringify({callId:c.callId,externalCallId:c.externalCallId,agentUser:c.agentUser,bridgeConnectionId}),{mode:0o600});
+      if(createSpeechScorer)c.initialAudio=initialAudio(c.noCustomerSpeechOrigin,createSpeechScorer(),
+        configuredSilenceMs??(c.introductionPlayback ? groqSilenceDeadlineMs : undefined));
       c.limit=data.maxCallDurationSeconds||0;
       setScriptLimit(data.businessQuestionCount);
-      if(data.mediaReady!==true){admissionStage='media_ready';const ready=await callback({action:'media-ready',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId},admissionAbort.signal);if(!ready.ok)throw Error('Media reservation was not activated');await ready.arrayBuffer();}
+      if(data.mediaReady!==true){admissionStage='media_ready';const ready=await socketCallback({action:'media-ready',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId},admissionAbort.signal);if(!ready.ok)throw Error('Media reservation was not activated');await ready.arrayBuffer();}
       if(closing||admissionAbort.signal.aborted)return;
       c.mediaReady=true;
       const canClassifyHangup=decision=>!(c.ending||c.closed||c.hold||c.transferred||c.handoffPending||
@@ -588,6 +653,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       },canClassifyHangup);
       clearTimeout(admissionTimeout);
       c.waitingCustomer=data.first==='customer';
+      c.customerFirst=c.waitingCustomer;
       if(c.waitingCustomer)c.customerFirstStartedAt=Date.now();
       if(!c.waitingCustomer)void turn({opening:true}); // Honor the assigned first-speaker setting.
       if(!testOnly)event(c,'retry-sync');
@@ -626,6 +692,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
     // Silence suppression can stop input packets completely after speech/noise.
     // Finalize from wall-clock inactivity as well as received silent PCM frames.
     const agentSpeaking=()=>Boolean(c.processing||c.queue.length||c.writing);
+    const awaitingWellbeing=()=>c.introductionPlayback&&(c.openingTurn||c.introductionTurn)&&
+      /\bhow are you\b[^?]*\?\s*$/i.test(c.turnText||'');
     function logSpeech(reason, audio, accepted=false, extra={}){
       if(!speechConfig.debug)return;
       logger(`Speech decision ${JSON.stringify({
@@ -658,10 +726,16 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
     function receiveSpeech(pcm){
       const ms=pcm.length/16;
       const preserveAudio=c.voiceFrames>0&&c.silent<speechHangoverMs;
-      const frame=suppressNoise(pcm,agentSpeaking()?speechConfig:listeningSpeechConfig,preserveAudio);
+      const frame=suppressNoise(pcm,agentSpeaking()&&!awaitingWellbeing()?speechConfig:listeningSpeechConfig,preserveAudio);
       const {level,voiced}=frame;
       // Keep consonants below the energy gate in the recognition waveform.
       frame.audio=pcm;
+      if(c.introductionPlayback){
+        frame.at=c.lastInputAt;
+        const history=c.ageRecognitionAudio??=[];
+        history.push(frame);
+        while(history[0].at<frame.at-6500)history.shift();
+      }
       const playback = c.writing || (c.lastOutputAt!==undefined && c.lastInputAt-c.lastOutputAt<playbackBufferMs+20);
       // Mask audible playback overlap from the initial VAD without changing STT input.
       if(c.initialAudio&&!c.ending)c.initialAudio.receive(voiced&&!playback?pcm:Buffer.alloc(pcm.length),c.lastInputAt,voiced&&Boolean(playback));
@@ -702,7 +776,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         }else if(c.silent>=speechConfig.onsetMs)discardSpeechOnset();
       }
       if(voiced&&c.frames.length)probePriority();
-      if(c.frames.length&&(c.silent>=endOfSpeechMs||c.frames.reduce((n,b)=>n+b.audio.length,0)>=320000))finishUtterance();
+      if(c.frames.length&&(c.silent>=(c.conversationEndpointMs??endOfSpeechMs)||c.frames.reduce((n,b)=>n+b.audio.length,0)>=320000))finishUtterance();
     }
     async function listen(pcm,signal,marginMs=0){
       const samples=upsample(pcm);
@@ -710,7 +784,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       const audio=wav(margin?Buffer.concat([margin,samples,margin]):samples).toString('base64');
       let response;
       try{
-        response=await callback({action:'listen',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId,audio},signal);
+        response=await socketCallback({action:'listen',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId,audio},signal);
       }catch{return {error:'transport_error'};}
       if(!response.ok){
         void response.body?.cancel().catch(()=>{});
@@ -729,12 +803,13 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       c.playbackReady=false;c.epoch++;c.controller?.abort();c.processing=false;
       c.playbackReported=true;c.queue.length=0;c.outputCarry=Buffer.alloc(0);
       try{
-        const interrupted=await callback({action:'interrupt',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId},AbortSignal.timeout(1200));
+        const interrupted=await socketCallback({action:'interrupt',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId},AbortSignal.timeout(1200));
         if(!interrupted.ok)logger('Voice cancellation callback declined; retrying caller turn through normal admission');
         void interrupted.body?.cancel().catch(()=>{});
       }catch{logger('Voice cancellation callback unavailable; retrying caller turn through normal admission');}
     }
-    const interruptsWithQuestion = text => isCustomerQuestion(text) || customerRequestsHuman(text);
+    const interruptsWithQuestion = text => isCustomerQuestion(text) || customerRequestsHuman(text) ||
+      Boolean(c.introductionPlayback && ['hearing','clarification'].includes(qualificationRepair(text)));
     function probePriority(){
       if(c.handoffAnnouncement||c.endOfferTurn||!agentSpeaking()||c.recognizing||c.turnCarry)return;
       if(c.priorityProbe?.frames!==c.frames)c.priorityProbe={frames:c.frames,nextMs:speechConfig.priorityProbeMs};
@@ -795,19 +870,68 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         c.recognitionAbort=recognitionAbort;
         const recognitionSignal=ms=>AbortSignal.any([recognitionAbort.signal,AbortSignal.timeout(ms)]);
         // Playback overlap keeps the existing stricter echo and interruption gates.
-        const speechConfirmed=Boolean(!duringPlayback&&!agentSpeaking()&&createSpeechScorer&&
-          await Promise.race([
+        const pendingRecognition=listen(pcm,recognitionSignal(3000)).then(result=>({result,parakeetResultAt:Date.now()}));
+        const speechCheck=!duringPlayback&&!agentSpeaking()&&createSpeechScorer
+          ? Promise.race([
             hasSpeech(pcm,createSpeechScorer()).catch(()=>false),
             delay(500,false,{signal:recognitionAbort.signal,ref:false}).catch(()=>false),
-          ]));
+          ]) : Promise.resolve(false);
+        const {result,parakeetResultAt}=await pendingRecognition;
+        const recognized=result.heard;
+        const fastTrusted=Boolean(c.introductionPlayback&&!duringPlayback&&!agentSpeaking()&&
+          typeof recognized?.confidence==='number'&&
+          recognized.confidence>=(c.conversationEndpointMs && c.hasCompletedSpeech ? 0.85 : 0.92)&&
+          speechDecision(recognized,metrics,listeningSpeechConfig,false).trusted);
+        const speechConfirmed=fastTrusted||await speechCheck;
         if(!canDecideSpeech())return;
         if(speechConfirmed)credibleSpeech();
-        const result=await listen(pcm,recognitionSignal(3000));
         if(!canDecideSpeech())return;
-        const heard=result.heard||{};
+        let heard=result.heard||{};
         let speaking=agentSpeaking();
-        const decisionConfig=duringPlayback||speaking?speechConfig:listeningSpeechConfig;
+        if(c.introductionPlayback&&!matchesPlayback(heard.text)&&
+           /^(?:(?:i(?:'m| am)|to be) )?(?:one|two|three|four|five|six|seven|eight|nine|[1-9]) years old[.! ]*$/i.test(heard.text||'')){
+          const history=(c.ageRecognitionAudio||[]).filter(frame=>frame.at<=endedVoiceAt+endOfSpeechMs);
+          if(history.length){
+            const recovered=await listen(Buffer.concat(history.map(frame=>frame.audio)),recognitionSignal(1200));
+            if(!canDecideSpeech())return;
+            const recoveredAge=statedAge(recovered.heard?.text||'');
+            if(recoveredAge>=10&&!matchesPlayback(recovered.heard.text)){
+              heard={...recovered.heard,confidence:undefined};
+              logSpeech('age_fragment_recovered',metrics,true);
+            }
+          }
+        }
+        const introductionAudio=(duringPlayback||speaking)&&c.introductionPlayback&&
+          (c.openingTurn||c.introductionTurn)&&heard.text?.trim()&&classifyIntroductionAudio(source,c.introductionPlayback);
+        if(introductionAudio==='echo'){
+          logSpeech('playback_echo_pcm',metrics);
+          return;
+        }
+        const wellbeingTurn=awaitingWellbeing();
+        const decisionConfig=(duringPlayback||speaking)&&!wellbeingTurn?speechConfig:listeningSpeechConfig;
         let decision=speechDecision(heard,metrics,decisionConfig,!c.endOfferTurn&&(duringPlayback||speaking));
+        const recentMachineText=c.machineHeardTexts||[];
+        const echoed=(duringPlayback||speaking)&&matchesPlayback(heard.text);
+        const introductionReply=wellbeingTurn&&!echoed&&isWellbeingReply(heard.text);
+        if(!echoed&&!c.handoffAnnouncement&&(decision.trusted||decision.reason==='low_confidence')&&machineHeard(heard.text)){
+          // A low word score also occurs on clean carrier announcements. Require
+          // another decode of the same PCM before acting on an uncertain prompt.
+          const retry=decision.trusted?undefined:await listen(pcm,recognitionSignal(1200),250);
+          if(!canDecideSpeech())return;
+          if(decision.trusted||isVoicemailGreeting(retry?.heard?.text)){
+            logSpeech('voicemail',metrics,false);
+            stopForVoicemail();return;
+          }
+        }
+        // Early carrier announcements often spell a number one digit at a time.
+        // Digits alone are never grounds to hang up or to launch an introduction.
+        const openingDigits = /^(?:[\d ,.!?-]+|(?:(?:zero|one|two|three|four|five|six|seven|eight|nine|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)[ ,.!?-]*)+)$/i;
+        if(c.introductionPlayback&&!c.introductionTurn&&c.epoch<=1&&(openingDigits.test(heard.text?.trim()||'')||
+           /^no est[aá] disponible[.! ]*$/i.test(heard.text?.trim()||'')&&
+           recentMachineText.filter(text=>openingDigits.test(text.trim())).length>=2)){
+          logSpeech('opening_digits',metrics);
+          return;
+        }
         // Phone audio can turn a clipped insult into a polite acknowledgment.
         // Require two matching abuse decodes before overriding the primary transcript.
         if(/^(?:oh[, ]+)?(?:thank you|thanks)(?:[,.! ]+(?:sir|ma['’]?am))?[.!? ]*$/i.test(heard.text?.trim()||'')){
@@ -846,13 +970,13 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         }
         const overlappingReply = !abuse&&(duringPlayback||speaking)&&
           decision.reason==='low_confidence'&&heard.text?.trim()&&
-          interruptionKind(heard.text)==='interrupt'&&!isGreetingOnly(heard.text)&&!matchesPlayback(heard.text);
+          (introductionReply||interruptionKind(heard.text)==='interrupt')&&!isGreetingOnly(heard.text)&&!matchesPlayback(heard.text);
         if(overlappingReply&&!c.frames.length&&c.recognizing===1){
           const retry=await listen(pcm,recognitionSignal(1200),250);
           if(!canDecideSpeech())return;
           const words=text=>String(text||'').toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(' ');
-          if(words(heard.text)===words(retry.heard?.text)&&!matchesPlayback(retry.heard?.text))
-            decision=speechDecision({text:heard.text},metrics,speechConfig,true);
+          if((words(heard.text)===words(retry.heard?.text)||introductionReply&&isWellbeingReply(retry.heard?.text))&&!matchesPlayback(retry.heard?.text))
+            decision=speechDecision({text:heard.text},metrics,decisionConfig,true);
         }
         const openingReply=c.waitingCustomer&&c.epoch===0||
           c.epoch===1&&c.openingTurn&&c.introductionTurn&&c.playbackReported;
@@ -880,7 +1004,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
           const compatible=Boolean(polarity&&polarity===shortAnswerPolarity(retryText));
           const agrees=Boolean(confirmed&&confirmed===words(retryText));
           const sameShortReply = Boolean(confirmedShortReply && confirmedShortReply===shortReply(retryText));
-          if(!speaking&&(agrees||(openingReply?compatible:sameShortReply))&&!explicitlyEndsCall(heard.text)&&
+          if(!speaking&&(agrees||introductionReply&&isWellbeingReply(retryText)||(openingReply?compatible:sameShortReply))&&!explicitlyEndsCall(heard.text)&&
             !isDirectedAbuse(heard.text)&&!isTransferOffer({role:'assistant',content:c.turnText||''})){
             decision=speechDecision({text:heard.text},metrics,decisionConfig,false);
             logSpeech('corroborated_transcript',metrics,Boolean(decision.accepted),{confidence:heard.confidence,retryConfidence:retry.heard?.confidence,compatible:compatible&&!agrees,retryMs:Date.now()-retryAt});
@@ -892,8 +1016,45 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
           logSpeech(result.error,metrics);
           return;
         }
-        if((duringPlayback||speaking)&&matchesPlayback(heard.text)){
+        if(introductionAudio==='independent'&&isHello(heard.text)&&!c.frames.length&&c.recognizing===1){
+          const epoch=c.epoch;
+          const retry=await listen(pcm,recognitionSignal(1200),250);
+          if(!canDecideSpeech()||c.epoch!==epoch)return;
+          if(isHello(retry.heard?.text)&&!c.frames.length&&c.recognizing===1){
+            const recognition={speechEndAt:endedVoiceAt,endpointAt,probeAt,parakeetResultAt,parakeetMs:heard.parakeetMs,recognizedAt:Date.now()};
+            credibleSpeech();
+            c.waitingCustomer=false;
+            logSpeech('independent_hello_during_introduction',metrics,true);
+            if(agentSpeaking())await interruptPlayback();
+            if(!canDecideSpeech())return;
+            releaseRecognition();
+            void turn({text:heard.text},recognition);
+            return;
+          }
+        }
+        if(echoed){
           logSpeech('playback_echo',metrics);
+          return;
+        }
+        if(introductionReply&&decision.trusted&&!c.handoffAnnouncement&&!c.endOfferTurn){
+          const recognition={speechEndAt:endedVoiceAt,endpointAt,probeAt,parakeetResultAt,parakeetMs:heard.parakeetMs,recognizedAt:Date.now()};
+          credibleSpeech();
+          c.waitingCustomer=false;
+          logSpeech('introduction_wellbeing_reply',metrics,true);
+          if(agentSpeaking()){
+            c.afterPlaybackReply={text:heard.text,recognition,epoch:c.epoch};
+          }else{
+            releaseRecognition();
+            void turn({text:heard.text},recognition);
+          }
+          return;
+        }
+        if(c.strictScript&&wellbeingTurn&&!speaking&&!duringPlayback&&speechConfirmed&&!decision.trusted&&
+           ['empty_transcript','low_confidence'].includes(decision.reason)&&
+           !c.wellbeingClarified&&!c.frames.length&&c.recognizing===1){
+          c.wellbeingClarified=true;
+          releaseRecognition();
+          void turn({unclearSpeech:true});
           return;
         }
         if(c.handoffAnnouncement){
@@ -911,15 +1072,29 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
           return;
         }
         const detail={confidence:heard.confidence??null,words:decision.words};
+        const screeningAnswerAtTail = speaking && c.strictScript && c.renderedThisTurn &&
+          c.synthesisDone && c.queue.length <= 15 && decision.trusted &&
+          shortAnswerPolarity(heard.text) && /\?\s*$/.test(c.turnText || '') &&
+          !c.endOfferTurn && !matchesPlayback(heard.text);
+        if(screeningAnswerAtTail){
+          credibleSpeech();
+          logSpeech('answer_deferred_at_question_tail',metrics,true,detail);
+          c.afterPlaybackReply={text:heard.text,epoch:c.epoch,
+            recognition:{speechEndAt:endedVoiceAt,endpointAt,probeAt,parakeetResultAt,parakeetMs:heard.parakeetMs,recognizedAt:Date.now()}};
+          return;
+        }
+        if(c.introductionPlayback&&decision.trusted&&!decision.priority&&
+           /\b(?:and|or|but|if|whether|because|you['’]re)\s*[.! ]*$/i.test(heard.text||'')){
+          carry();
+          logSpeech('incomplete_fragment',metrics,false,detail);
+          return;
+        }
         const questionInterrupt=decision.trusted&&interruptsWithQuestion(heard.text);
         if(priority?.semanticPause&&(!decision.trusted||!decision.priority&&!questionInterrupt)){
           logSpeech('priority_unconfirmed_resume',metrics,false,{...detail,finalReason:decision.reason});
           return;
         }
         if(decision.trusted||speechConfirmed)c.answerDetector?.transcript(heard.text,!duringPlayback&&!speaking);
-        if(decision.trusted&&(decision.accepted||decision.words>=2)&&!c.answerDetector?.ownsVoicemail&&machineHeard(heard.text)){
-          logSpeech('voicemail',metrics,false,detail);stopForVoicemail();return;
-        }
         // Preserve explicit transfer consent until the offer finishes playing.
         const acceptsOffer=decision.reason==='backchannel'&&affirmativeTransferConsent(heard.text)&&isTransferOffer({role:'assistant',content:c.turnText||''});
         const continuing=c.frames.length||c.recognizing>1||c.lastVoicedAt>endedVoiceAt&&c.voiceFrames>=speechConfig.onsetMs/2;
@@ -942,7 +1117,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         credibleSpeech();
         c.customerHolding=asksToWait(heard.text);
         if(c.noResponseEnding){c.endAfterPlayback=false;c.noResponseEnding=false;}
-        const recognition={speechEndAt:endedVoiceAt,endpointAt,probeAt,recognizedAt:Date.now()};
+        const recognition={speechEndAt:endedVoiceAt,endpointAt,probeAt,parakeetResultAt,parakeetMs:heard.parakeetMs,recognizedAt:Date.now()};
         if(c.endOfferTurn){
           logSpeech('after_end_offer',metrics,false,detail);
           c.endOfferReply={payload:{text:heard.text},recognition};
@@ -989,9 +1164,9 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       const nativeOnly=absoluteDeadline||answerDetection(reason)||reason==='call_duration_limit'||reason==='abusive_language'||reason==='customer_silence_timeout';
       if(!c||c.ending||closing||c.transferred||(!absoluteDeadline&&(c.handoffPending||c.nativeTransferPending||
          c.handoffAnnouncement&&(c.playbackReported||reason!=='abusive_language')||c.prepareRequested)))return;
-      const value={action:'hangup',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId};
+      const value={action:'hangup',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId,bridgeConnectionId};
       if(reason){
-        const endReason=(absoluteDeadline||answerDetection(reason))?reason:['voicemail_detected','customer_request','call_duration_limit','no_speech_timeout','audio_link_timeout','audio_bridge_failure','no_business_outcome_timeout','customer_silence_timeout','abusive_language'].includes(reason)?reason:'media_pipeline_failure';
+        const endReason=(absoluteDeadline||answerDetection(reason))?reason:['voicemail_detected','customer_request','call_duration_limit','no_speech_timeout','audio_link_timeout','audio_bridge_failure','no_business_outcome_timeout','customer_silence_timeout','abusive_language','groq_rate_limit'].includes(reason)?reason:'media_pipeline_failure';
         value.endInitiation={reason:endReason,decidedAt:new Date().toISOString(),evidence,...(disposition?{disposition}:{})};
       }
       // Persist classifier actions before mutating playback state so a disk error
@@ -1021,7 +1196,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         if(!answerDetection(reason))persistEvent(value);
         void deliverEvent(value,path.join(spoolDir,`${value.eventId}.event.json`),true);
         // The direct audio leg can close while the website verifies the native customer state.
-        if(c.externalCallId.startsWith('direct-')&&['customer_silence_timeout','call_duration_limit'].includes(reason))
+        if(c.externalCallId.startsWith('direct-')&&(['customer_silence_timeout','call_duration_limit'].includes(reason) ||
+           reason==='no_customer_speech_deadline'&&(c.introductionPlayback||c.waitingCustomer)))
           releaseAiMedia(c);
         return;
       }
@@ -1038,13 +1214,13 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       void deliverEvent(value,path.join(spoolDir,`${value.eventId}.event.json`),true);
     }
     function setScriptLimit(count){
-      if(Number.isInteger(count)&&count>=1&&count<=3)
+      if(!c.limit&&Number.isInteger(count)&&count>=1&&count<=3)
         c.scriptLimitMs=Math.min(c.scriptLimitMs??Infinity,count<=2?90000:120000);
     }
     let checkingState=false;
     const stateWatch=setInterval(async()=>{
       if(testOnly||!c||closing||c.closed||checkingState)return;checkingState=true;
-      try{const response=await callback({action:'call-state',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId},AbortSignal.timeout(5000));if(response.ok){const state=await response.json();if(closing||calls.get(c.uuid)!==c)return;
+      try{const response=await socketCallback({action:'call-state',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId},AbortSignal.timeout(5000));if(response.ok){const state=await response.json();if(closing||calls.get(c.uuid)!==c)return;
         if(state.customerEnded||state.transferSubmitted)releaseAiMedia(c);
         else {
           const connected = Date.parse(state.connectedAt);
@@ -1057,7 +1233,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
           c.businessOutcome ||= state.businessOutcome===true;
           const count=state.businessQuestionCount;
           setScriptLimit(count);
-          if(Number.isInteger(count)&&count>3&&c.businessDeadline===undefined){
+          if(!c.limit&&Number.isInteger(count)&&count>3&&c.businessDeadline===undefined){
             const connected=Date.parse(state.connectedAt);
             c.businessOrigin=Number.isFinite(connected)?Math.min(Date.now(),connected):c.started;
             c.businessDeadline=c.businessOrigin+120000;
@@ -1065,21 +1241,32 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         }}}
       catch{/* A network failure never proves a customer has ended. */}finally{checkingState=false;}
     },1500);stateWatch.unref();
+    const speakingOrListening=()=>Boolean(c.processing||c.queue.length||c.writing||c.frames.length||c.recognizing||c.turnCarry);
     const silence=setInterval(()=>{
       if(!c?.mediaReady||c.ending||c.voicemailDetected||c.transferred||closing)return;
       const now=Date.now();
       if(c.initialAudio?.speech&&!c.callerSpoke)credibleSpeech();
-      if(c.waitingCustomer&&!c.callerSpoke){
+      const pilotOpening=Boolean(c.introductionPlayback);
+      if(pilotOpening&&!c.callerSpoke&&!c.hold&&!c.handoffPending&&!c.prepareRequested&&!c.nativeTransferPending){
+        const elapsed=now-c.noCustomerSpeechOrigin;
+        const pending=recentVoice(now)||c.frames.length||c.recognizing||c.turnCarry;
+        if(elapsed>=(c.customerSilenceMs??groqSilenceDeadlineMs)&&!pending){
+          void endCustomerCall(false,'no_customer_speech_deadline',`origin=${c.noCustomerSpeechOriginSource}; elapsed_ms=${elapsed}`);
+          return;
+        }
+      }
+      if(!pilotOpening&&c.waitingCustomer&&!c.callerSpoke){
         const elapsed=now-c.customerFirstStartedAt;
+        const customerFirstLimit=c.customerSilenceMs??customerFirstDeadlineMs;
         const speechPending=recentVoice(now)||c.frames.length||c.recognizing||c.turnCarry;
         if(!c.hold&&!c.handoffPending&&!c.prepareRequested&&!c.nativeTransferPending){
-          if(elapsed>=customerFirstDeadlineMs&&!c.answerDetector?.ownsSilence){
+          if(elapsed>=customerFirstLimit&&!c.answerDetector?.ownsSilence){
             // Let speech near the cutoff finish recognition before deciding.
-            if(!speechPending||elapsed>=customerFirstDeadlineMs+6500){
+            if(!speechPending||elapsed>=customerFirstLimit+6500){
               void endCustomerCall(testOnly,testOnly?'no_speech_timeout':'no_customer_speech_deadline',`origin=media_ready; elapsed_ms=${elapsed}`);
               return;
             }
-          }else if(elapsed<customerFirstDeadlineMs&&elapsed>=customerFirstIntroMs&&!speechPending&&c.epoch===0){
+          }else if(elapsed<customerFirstLimit&&elapsed>=customerFirstIntroMs&&!speechPending&&c.epoch===0){
             void turn({opening:true,silenceOpening:true});
           }
         }
@@ -1087,7 +1274,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       const initial=c.initialAudio?.evaluate(now);
       if(initial) {
         logger(`Initial caller audio diagnostic call ${c.callId}: ${JSON.stringify(initial)}`);
-        if (enforceInitialSilence && !c.answerDetector?.ownsSilence && !c.waitingCustomer && !c.callerSpoke && now>=c.noCustomerSpeechOrigin+noCustomerSpeechMs && initial.result === 'no_speech_timeout' && !recentVoice(now) &&
+        if (!pilotOpening && enforceInitialSilence && !c.answerDetector?.ownsSilence && !c.waitingCustomer && !c.callerSpoke && now>=c.noCustomerSpeechOrigin+(c.customerSilenceMs??noCustomerSpeechMs) && initial.result === 'no_speech_timeout' && !recentVoice(now) &&
             !c.hold && !c.transferred && !c.handoffPending && !c.prepareRequested && !c.recognizing && !c.frames.length) {
           const detail = `digital_silence; pcm_ms=${initial.audioMs}; decision_delay_ms=${initial.decisionDelayMs}`;
           void endCustomerCall(false,'initial_no_speech_timeout',detail);
@@ -1097,10 +1284,10 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       if(!c.lastInputAt&&!c.reportedNoPcm&&Date.now()-c.started>=10000){
         c.reportedNoPcm=true;logger(`Audio lifecycle diagnostic: no inbound PCM for call ${c.callId} after 10 seconds`);
       }
-      const initialDeadline=c.noCustomerSpeechOrigin+noCustomerSpeechMs;
+      const initialDeadline=c.noCustomerSpeechOrigin+(c.customerSilenceMs??noCustomerSpeechMs);
       // Give speech already entering recognition time to clear the echo and confidence checks.
       const verifyingSpeech=now<initialDeadline+6500&&(recentVoice(now)||c.frames.length||c.recognizing||c.turnCarry);
-      if(!c.answerDetector?.ownsSilence&&!testOnly&&!c.waitingCustomer&&!c.callerSpoke&&now>=initialDeadline&&!verifyingSpeech){
+      if(!pilotOpening&&!c.answerDetector?.ownsSilence&&!testOnly&&!c.waitingCustomer&&!c.callerSpoke&&now>=initialDeadline&&!verifyingSpeech){
         const evidence=`origin=${c.noCustomerSpeechOriginSource}; elapsed_ms=${now-c.noCustomerSpeechOrigin}`;
         void endCustomerCall(false,'no_customer_speech_deadline',evidence);
         return;
@@ -1116,6 +1303,11 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       }
       if(c.limit&&now-c.started>=c.limit*1000&&
          !c.handoffPending&&!c.nativeTransferPending&&!c.handoffAnnouncement&&!c.prepareRequested){
+        if(c.strictScript){
+          if(speakingOrListening())return;
+          if(!c.scriptDurationDispatched){c.scriptDurationDispatched=true;void turn({silenceStep:4});return;}
+          if(c.endAfterPlayback){void endCustomerCall(false,'call_duration_limit');return;}
+        }
         void endCustomerCall(false,'call_duration_limit');
         return;
       }
@@ -1129,7 +1321,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       const blocked=recentVoice(now)||c.turnCarry||c.hold||c.customerHolding||c.handoffAnnouncement||c.nativeTransferPending||
         c.handoffPending||c.prepareRequested||c.syncHandoffPending||c.processing||c.queue.length||c.writing||
         c.frames.length||c.recognizing;
-      const step=c.silenceClock.tick(now,Boolean(blocked||!c.callerSpoke||!c.hasCompletedSpeech||
+      const step=c.silenceClock.tick(now,Boolean(blocked||!c.callerSpoke||!pilotOpening&&!c.hasCompletedSpeech||
         !c.playbackReported&&c.renderedThisTurn||c.endAfterPlayback||c.watchdogPending));
       if(c.workerFailureAt!==undefined&&Date.now()>=c.workerFailureAt&&
          !c.hold&&!c.transferred&&!c.handoffPending&&!c.prepareRequested&&!c.syncHandoffPending){
@@ -1142,7 +1334,7 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
          !c.hold&&!c.customerHolding&&!c.transferred&&!c.handoffPending&&!c.prepareRequested&&!c.syncHandoffPending&&
          (c.lastVoicedAt===undefined||Date.now()-c.lastVoicedAt>=endOfSpeechMs)){
         c.watchdogPending=true;
-        const value={action:'hangup',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId,
+        const value={action:'hangup',eventId:crypto.randomUUID(),externalCallId:c.externalCallId,callId:c.callId,bridgeConnectionId,
           endInitiation:{reason:'no_business_outcome_timeout',decidedAt:new Date().toISOString(),evidence:'no_valid_script_answer'}};
         persistEvent(value);void deliverEvent(value,path.join(spoolDir,`${value.eventId}.event.json`),true);
         return;
@@ -1155,11 +1347,18 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
         return;
       }
       if(c.endAfterPlayback){void endCustomerCall(Boolean(c.noResponseEnding));return;}
-      if(step==='timeout'&&!c.answerDetector?.ownsSilence){void endCustomerCall(false,'customer_silence_timeout');return;}
+      if(step==='timeout'&&(pilotOpening||!c.answerDetector?.ownsSilence)){
+        if(c.strictScript&&c.limit){
+          if(!c.scriptSilenceNotified){c.scriptSilenceNotified=true;void turn({silenceStep:3});}
+          return;
+        }
+        void endCustomerCall(false,'customer_silence_timeout');return;
+      }
       if(step==='recover')void turn({silenceStep:1});
       if(step==='continue')void turn({silenceStep:2});
     },100);silence.unref();
-    socket.on('error',()=>socket.destroy());
+    let socketErrorCode;
+    socket.on('error',error=>{socketErrorCode=error.code;socket.destroy();});
     socket.on('close',()=>{clearTimeout(admissionTimeout);admissionAbort.abort();if(c?.detachTimer)clearTimeout(c.detachTimer);if(c?.syncRetryTimer)clearTimeout(c.syncRetryTimer);audioSockets.delete(socket);if(claimedUuid&&!initializing)audioIds.delete(claimedUuid);closing=true;clearInterval(timer);clearInterval(silence);clearInterval(stateWatch);if(c){if(c.answerDetector)c.answerDetector.close();else if(!c.mediaReady)callAnswer?.recordUnavailable(c.callId,c.noCustomerSpeechOrigin,'call_closed_before_media_ready');c.recognitionAbort?.abort();c.priorityProbe?.pending?.abort();flushNoise();logger(`Audio end call ${c.callId}: ${JSON.stringify({durationMs:Date.now()-c.started,inputPcmBytes:c.inputPcmBytes||0,inputVoicedMs:c.inputVoicedMs||0,outputPcmBytes:c.outputPcmBytes||0,inputGapFlushes:c.inputGapFlushes||0,bufferedSpeechBytes:c.frames.reduce((n,b)=>n+b.audio.length,0)})}`);recentSpeech.push({prefix:c.uuid.slice(0,4),voiceFlowRevision:c.voiceFlowRevision||'missing',inputVoicedMs:c.inputVoicedMs||0,speechProbeFailures:c.speechProbeFailures||0,speechFallbacks:0,lastSpeechIssue:c.lastSpeechIssue||null});if(recentSpeech.length>5)recentSpeech.shift();c.closed=true;c.initialAudio?.close();c.controller?.abort();c.queue.length=0;c.outputCarry=Buffer.alloc(0);calls.delete(c.uuid);
       const finishCallRecording=()=>{
         finishRecording(c);
@@ -1167,7 +1366,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
       };
       const ended={durationSeconds:Math.floor((Date.now()-c.started)/1000)};
       if(c.mediaReady&&!remoteHangup&&!c.ending&&!c.transferred&&!c.handoffPending&&!c.prepareRequested&&!c.handoffAnnouncement)
-        ended.endInitiation={reason:'audio_bridge_failure',decidedAt:new Date().toISOString(),evidence:'audio_socket_closed'};
+        ended.endInitiation={reason:'audio_bridge_failure',decidedAt:new Date().toISOString(),
+          evidence:socketErrorCode?`audio_socket_error:${socketErrorCode}`:'audio_socket_closed'};
       if(c.handoffPending&&c.transferred){
         event(c,'ended',ended);
         setImmediate(finishCallRecording);
@@ -1181,8 +1381,8 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
   // Reconciliation may wait on native APIs or voice setup. Keep leases fresh independently.
   const heartbeat=setInterval(()=>{
     if(testOnly)return;
-    void callback({action:'heartbeat',eventId:crypto.randomUUID(),externalCallId:'bridge-maintenance',
-      activeCallIds:[...calls.values()].filter(call=>call.mediaReady).map(call=>call.callId)},AbortSignal.timeout(5000))
+    for(const bridgeConnectionId of connectionIds)void callback({bridgeConnectionId,action:'heartbeat',eventId:crypto.randomUUID(),externalCallId:'bridge-maintenance',
+      activeCallIds:[...calls.values()].filter(call=>call.mediaReady&&call.bridgeConnectionId===bridgeConnectionId).map(call=>call.callId)},AbortSignal.timeout(5000))
       .then(response=>response.arrayBuffer()).catch(()=>logger('Bridge heartbeat deferred'));
   },15000);
   heartbeat.unref();
@@ -1190,19 +1390,19 @@ function createBridge({siteUrl,connectionId,secret,spoolDir,fetchImpl=fetch,logg
   const maintenance=setInterval(()=>{
     if(maintaining||maintenanceRetryAt>Date.now())return;
     maintaining=true;
-    void callback({action:'maintenance',eventId:crypto.randomUUID(),externalCallId:'bridge-maintenance',activeCallIds:[...calls.values()].map(c=>c.callId)})
-      .then(async response=>{
+    void Promise.allSettled(connectionIds.map(async bridgeConnectionId=>{
+      try{const response=await callback({bridgeConnectionId,action:'maintenance',eventId:crypto.randomUUID(),externalCallId:'bridge-maintenance',activeCallIds:[...calls.values()].filter(call=>call.bridgeConnectionId===bridgeConnectionId).map(c=>c.callId)});
         if(response.status===429||response.status>=500)maintenanceRetryAt=Date.now()+30000;
         await response.arrayBuffer();
-      })
-      .catch(()=>{maintenanceRetryAt=Date.now()+30000;logger('Queue maintenance deferred');})
+      }catch{maintenanceRetryAt=Date.now()+30000;logger('Queue maintenance deferred');}
+    }))
       .finally(()=>{maintaining=false;});
   },15000);maintenance.unref();
   const retry=setInterval(()=>{for(const [id,r]of registered)if(r.expires<Date.now())registered.delete(id);void flushEvents();},1000);retry.unref();
   return {control,audio,close(){callAnswer?.close();shuttingDown=true;for(const timer of confirmationTimers)clearTimeout(timer);confirmationTimers.clear();clearInterval(retry);clearInterval(maintenance);clearInterval(heartbeat);for(const socket of audioSockets)socket.destroy();control.close();audio.close();},flushEvents};
 }
 if(require.main===module){
-  const bridge=createBridge({callAnswerOptions:{},speech:JSON.parse(process.env.SHAHVEX_VICIDIAL_SPEECH||'{}'),siteUrl:process.env.SHAHVEX_SITE_URL,connectionId:process.env.SHAHVEX_VICIDIAL_CONNECTION_ID,secret:process.env.SHAHVEX_VICIDIAL_BRIDGE_SECRET,spoolDir:process.env.SHAHVEX_VICIDIAL_SPOOL||'/var/lib/shahvex-vicidial/events',maxCalls:Number(process.env.SHAHVEX_VICIDIAL_MAX_CALLS||10)});
+  const bridge=createBridge({callAnswerOptions:{},speech:JSON.parse(process.env.SHAHVEX_VICIDIAL_SPEECH||'{}'),siteUrl:process.env.SHAHVEX_SITE_URL,connectionId:process.env.SHAHVEX_VICIDIAL_CONNECTION_ID,sharedRoutes:JSON.parse(process.env.SHAHVEX_VICIDIAL_SHARED_ROUTES||'[]'),secret:process.env.SHAHVEX_VICIDIAL_BRIDGE_SECRET,spoolDir:process.env.SHAHVEX_VICIDIAL_SPOOL||'/var/lib/shahvex-vicidial/events',maxCalls:Number(process.env.SHAHVEX_VICIDIAL_MAX_CALLS||10)});
   bridge.control.listen(Number(process.env.SHAHVEX_VICIDIAL_CONTROL_PORT||8790),'127.0.0.1');
   bridge.audio.listen(Number(process.env.SHAHVEX_VICIDIAL_AUDIO_PORT||9019),process.env.SHAHVEX_VICIDIAL_AUDIO_HOST||'127.0.0.1');
 }

@@ -1,5 +1,8 @@
+import { dialerReplyProvider, dialerScriptRevision, personalizeDialerIdentity } from "../gateway/dialer-reply-provider.cjs";
+import { liveScriptPlayback } from "../gateway/lauren-playback.cjs";
+import { strictCampaign, scriptedAgeAction } from "../gateway/strict-campaign.cjs";
 import { pcAiRequest } from "./pc-ai-engine";
-import { briefAgentOpening, rephrasedAgentOpening } from "./agent-context-answer";
+import { briefAgentOpening, dialerIntroduction, rephrasedAgentOpening } from "./agent-context-answer";
 import { streamAgentReply } from "./agent-test-stream";
 import "server-only";
 import type { PoolClient } from "pg";
@@ -17,8 +20,9 @@ import {
   scriptTestConfig,
   defaultInitialScript,
   initialScriptDetails,
+  emptyScriptDetails,
 } from "./agent-script-details";
-import { campaignSettings } from "./campaign-config";
+import { CAMPAIGN_AI_EXTRACTION_MAX_LENGTH, campaignSettings } from "./campaign-config";
 import { bpoEntitlements, bpoLeadUsage } from "./bpo-entitlements";
 
 export async function assignedVicidial(
@@ -99,7 +103,7 @@ export async function startVicidialAgent(
       throw Error("The VICIdial route changed during startup. Retry from the current campaign.");
     }
     const found = await client.query(
-      `SELECT a.id,a.name,a.local_voice_id,a.speaks_first,a.conversation_style,a.daily_call_limit,
+      `SELECT a.id,a.name,a.local_voice_id,a.speaks_first,a.conversation_style,a.daily_call_limit,a.reply_provider,
       COALESCE(NULLIF(BTRIM(a.agent_script),''),s.script_text,'') script_text,b.bpo_id,b.is_active,b.dialing_mode
       FROM agents a LEFT JOIN LATERAL (SELECT * FROM script_assignments WHERE agent_id=a.id ORDER BY created_at DESC LIMIT 1) s ON TRUE
       LEFT JOIN bpo_created_agents b ON b.agent_id=a.id WHERE a.id=$1 AND a.role='AGENT' AND a.deleted_at IS NULL AND a.status='APPROVED'`,
@@ -203,7 +207,10 @@ export async function startVicidialAgent(
       )
     )
       throw Error("Assigned voice is not available to this workspace");
-    const details = usesInitialScript
+    const useGroq = dialerReplyProvider("vici-preparation", a.id, a.reply_provider) === "groq";
+    const details = mapped && a.script_text.length > CAMPAIGN_AI_EXTRACTION_MAX_LENGTH
+      ? emptyScriptDetails()
+      : usesInitialScript || useGroq
       ? initialScriptDetails(a.script_text)
       : await extractAgentScript(
           c.owner_id,
@@ -214,28 +221,35 @@ export async function startVicidialAgent(
       {
         name: a.name,
         voice: a.local_voice_id,
-        first: a.speaks_first === "customer" ? "customer" : "ai",
+        first: useGroq || a.speaks_first !== "customer" ? "ai" : "customer",
         script: a.script_text,
         style: a.conversation_style || "Professional",
       },
       details,
     );
     await warmSelectedVoice(config.voice);
-    const opening = briefAgentOpening(config);
+    const openingConfig = useGroq ? personalizeDialerIdentity({ ...config, replyProvider: "groq" }) : config;
+    const opening = useGroq ? "Hello." : briefAgentOpening(openingConfig);
     if (opening) {
       const signal = AbortSignal.timeout(45_000);
       if (process.env.SHAHVEX_PC_AI_URL) {
         const prepared = await pcAiRequest("/tester/prepare-opening", {
-          method:"POST", signal, headers:{"content-type":"application/json"}, body:JSON.stringify(config),
+          method:"POST", signal, headers:{"content-type":"application/json"}, body:JSON.stringify(openingConfig),
         }, c.owner_id);
         if (!prepared.ok) throw Error("Agent opening audio could not be prepared");
         await prepared.body?.cancel();
       } else {
-        for (const text of [opening, rephrasedAgentOpening(config)]) {
+        for (const text of [opening, useGroq ? dialerIntroduction(openingConfig) : rephrasedAgentOpening(openingConfig)]) {
           if (!text) continue;
           await streamAgentReply({messages:[], fixedSpeech:text, voice:config.voice, openingAudio:true,
-            cacheAudio:true, signal, engine, send:async()=>{}, timing:async()=>{}, onText:()=>{}});
+            cacheAudio:true, cacheRevision: useGroq ? dialerScriptRevision(openingConfig) : undefined, signal, engine, send:async()=>{}, timing:async()=>{}, onText:()=>{}});
         }
+        const sections = useGroq ? strictCampaign(openingConfig.script) : undefined;
+        const transfer = sections && scriptedAgeAction(sections);
+        if (transfer?.speech) await streamAgentReply({
+          ...liveScriptPlayback(engine, transfer.speech, true),
+          messages:[], voice:"lauren", signal, send:async()=>{}, timing:async()=>{}, onText:()=>{},
+        });
       }
     }
     const key = decryptCredential(c.secret_ciphertext),
@@ -272,6 +286,7 @@ export async function startVicidialAgent(
       remoteUser,
       campaignId: c.campaign_id,
     });
+    const mappedSettings = mapped ? campaignSettings.parse(mapped.settings) : undefined;
     const prepared = await client.query(
       `INSERT INTO vicidial_pool_agents(agent_id,pool_id,remote_user,ready,config,dialing_source,max_call_duration_seconds)
       VALUES($1,$2,$3,TRUE,$4::jsonb,$5,$6) ON CONFLICT(agent_id) DO UPDATE SET
@@ -289,13 +304,11 @@ export async function startVicidialAgent(
         remoteUser,
         JSON.stringify({
           ...config,
-          campaignSettings: mapped
-            ? campaignSettings.parse(mapped.settings)
-            : {},
+          campaignSettings: mappedSettings || {},
           transferInGroup: mapped?.transfer_in_group || live.transferInGroup,
         }),
         options.dialingSource || "DIRECT",
-        options.maxCallDurationSeconds || 0,
+        mappedSettings?.callControls?.maxDurationSeconds ?? options.maxCallDurationSeconds ?? 0,
         canRefreshIdlePool ? own.pool_id : null,
       ],
     );
@@ -342,7 +355,7 @@ export async function startVicidialAgent(
 
 export async function stopVicidialAgent(
   agentId: string,
-  options: { disableAssignment?: boolean } = {},
+  options: { disableAssignment?: boolean; allowUnverifiedNativeStop?: boolean } = {},
 ) {
   const pool = await db();
   const row = (
@@ -361,7 +374,7 @@ export async function stopVicidialAgent(
     "UPDATE ai_agent_runtime_states SET state='OFFLINE',updated_at=NOW() WHERE agent_id=$1 AND call_id IS NULL",
     [agentId],
   );
-  if (!row) return;
+  if (!row) return true;
   await pool.query(
     "UPDATE vicidial_pool_agents SET ready=FALSE,updated_at=NOW() WHERE agent_id=$1",
     [agentId],
@@ -371,24 +384,29 @@ export async function stopVicidialAgent(
       "DELETE FROM vicidial_pool_agents WHERE agent_id=$1 AND NOT EXISTS(SELECT 1 FROM ai_agent_runtime_states r WHERE r.agent_id=$1 AND r.call_id IS NOT NULL)",
       [agentId],
     );
-    return;
+    return true;
   }
-  const response = await vicidialRequest(
-    c.server_url,
-    c.username,
-    decryptCredential(c.secret_ciphertext),
-    {
-      function: "update_remote_agent",
-      agent_user: row.remote_user,
-      status: "INACTIVE",
-    },
-  );
-  if (
-    !response.includes(
-      "NOTICE: update_remote_agent REMOTE AGENT IS ALREADY INACTIVE",
+  try {
+    const response = await vicidialRequest(
+      c.server_url,
+      c.username,
+      decryptCredential(c.secret_ciphertext),
+      {
+        function: "update_remote_agent",
+        agent_user: row.remote_user,
+        status: "INACTIVE",
+      },
+    );
+    if (
+      !response.includes(
+        "NOTICE: update_remote_agent REMOTE AGENT IS ALREADY INACTIVE",
+      )
     )
-  )
-    requireVicidialSuccess(response, "update_remote_agent");
+      requireVicidialSuccess(response, "update_remote_agent");
+  } catch (error) {
+    if (!options.allowUnverifiedNativeStop) throw error;
+    return false;
+  }
   await pool.query(
     "UPDATE vicidial_pool_agents SET line_state='INACTIVE',line_error='' WHERE agent_id=$1",
     [agentId],
@@ -397,4 +415,5 @@ export async function stopVicidialAgent(
     "DELETE FROM vicidial_pool_agents WHERE agent_id=$1 AND NOT EXISTS(SELECT 1 FROM ai_agent_runtime_states r WHERE r.agent_id=$1 AND r.call_id IS NOT NULL)",
     [agentId],
   );
+  return true;
 }

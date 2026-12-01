@@ -25,6 +25,7 @@ function isHarassment(customer) {
 }
 function explicitlyEndsCall(customer) {
   const text = normalize(customer);
+  if (/^do you want me to hang[ -]?up(?: or what do you want me to do)?(?:,? ma'am)?[.!? ]*$/i.test(text)) return false;
   if (/\b(?:he|she|they|someone) (?:said|asked|told)\b/i.test(text)) return false;
   if (/\b(?:don't|do not|never)\s+(?:hang up|end (?:the|this) call|stop calling)\b/i.test(text)) return false;
   if(/^(?:(?:please|can you|could you|would you|will you)\s+)?(?:hang[ -]?(?:up|out)|end|cut|disconnect|terminate)(?: (?:the|this|my|your))?(?: (?:phone )?call)?(?: for me)?(?: right now| now)?(?: please)?[.!? ]*$/i.test(text))return true;

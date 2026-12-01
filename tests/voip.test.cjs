@@ -87,7 +87,7 @@ test('server bridge defaults override client values and are never returned as pl
     'server-only': {}, 'next/headers': { cookies: async () => ({ get: () => ({ value: 'fixture' }) }) },
     './session': { readSession: async () => ({ role: 'ADMIN', agentId: 'owner' }) },
     './database': { db: async () => pool }, './vicidial': vici,
-    './credential-crypto': { encryptCredential: value => value === secret ? 'encrypted-default' : 'encrypted-api' },
+    './credential-crypto': { encryptCredential: value => value === secret ? 'encrypted-default' : value.startsWith('fixture-manual-bridge-') ? 'encrypted-manual' : 'encrypted-api' },
   });
   try {
     const get = await controller.getVoip(new Request('https://site.example.test/api/admin/voip'), 'admin');
@@ -108,6 +108,23 @@ test('server bridge defaults override client values and are never returned as pl
     assert.equal(update.params[5], 'https://bridge.example.test');
     assert.equal(JSON.parse(update.params[0]).bridgeUrl, undefined);
     assert.equal(queries.at(-1).sql, 'COMMIT');
+    queries.length = 0;
+    const manualSecret = 'fixture-manual-bridge-secret-with-32-characters';
+    const manual = await controller.postVoip(new Request('https://site.example.test/api/admin/voip', {
+      method: 'POST', headers: { origin: 'https://site.example.test' },
+      body: JSON.stringify({
+        action: 'save', name: 'Dialer', serverUrl: 'https://dialer.example.test', username: 'dialer',
+        secret: 'api-secret', method: 'NON_AGENT_API', enabled: true,
+        bridge: { url: 'https://manual-bridge.example.test', secret: manualSecret },
+        liveConfig: { enabled: true, remoteUsers: ['78618'], transferInGroup: 'SALES' },
+      }),
+    }), 'admin');
+    assert.equal(manual.status, 201);
+    assert.equal((await manual.text()).includes(manualSecret), false);
+    const manualUpdate = queries.find(entry => entry.sql.startsWith('UPDATE voip_connections'));
+    assert.equal(manualUpdate.params[1], 'encrypted-manual');
+    assert.equal(manualUpdate.params[5], 'https://manual-bridge.example.test');
+    assert.equal(manualUpdate.params[6], true);
   } finally {
     for (const key of ['SHAHVEX_VICIDIAL_BRIDGE_URL', 'SHAHVEX_VICIDIAL_BRIDGE_SECRET', 'CREDENTIAL_ENCRYPTION_KEY']) {
       if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];

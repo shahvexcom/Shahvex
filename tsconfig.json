@@ -82,7 +82,9 @@
     ".next-six-recording-fixes-final/types/**/*.ts",
     ".next-six-recording-fixes-final/dev/types/**/*.ts",
     ".next-fast-handoff-final/types/**/*.ts",
-    ".next-fast-handoff-final/dev/types/**/*.ts"
+    ".next-fast-handoff-final/dev/types/**/*.ts",
+    ".next-campaign-save-release/types/**/*.ts",
+    ".next-campaign-save-release/dev/types/**/*.ts"
   ],
   "exclude": [
     "node_modules"
