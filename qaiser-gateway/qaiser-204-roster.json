@@ -1,0 +1,81 @@
+{
+  "campaign": "204",
+  "destination": "9030",
+  "agents": [
+    {
+      "remote": "2001",
+      "reservation": "9050",
+      "id": "8bf71fe7-095e-4f06-9418-d10fe615ddaa"
+    },
+    {
+      "remote": "2002",
+      "reservation": "9051",
+      "id": "185619de-7f7c-4305-9156-e3729fe2fbea"
+    },
+    {
+      "remote": "2003",
+      "reservation": "9052",
+      "id": "ed7662e7-d84c-4bba-8f94-08ae74d72f27"
+    },
+    {
+      "remote": "2004",
+      "reservation": "9053",
+      "id": "c05f615e-83c0-49bb-ab97-f2b06802adfd"
+    },
+    {
+      "remote": "2005",
+      "reservation": "9054",
+      "id": "a8086646-2c45-4c96-a200-d5e51cbb0e5a"
+    },
+    {
+      "remote": "2006",
+      "reservation": "9055",
+      "id": "f56a6c0b-b199-4ab0-a5ee-fc30b30c0b4e"
+    },
+    {
+      "remote": "2007",
+      "reservation": "9056",
+      "id": "2aec69f8-b22d-4430-8c82-b4cdf7552195"
+    },
+    {
+      "remote": "2008",
+      "reservation": "9057",
+      "id": "6031aaf6-44b9-44cf-9126-3dd21d30ff47"
+    },
+    {
+      "remote": "2009",
+      "reservation": "9058",
+      "id": "ce224afb-47b1-45a7-a51f-2a9fcde51720"
+    },
+    {
+      "remote": "2010",
+      "reservation": "9059",
+      "id": "b0546d37-0eb4-49b3-ba82-73cc439cedf6"
+    },
+    {
+      "remote": "2026",
+      "reservation": "9030",
+      "id": "qaiser-sip-2026"
+    },
+    {
+      "remote": "2027",
+      "reservation": "9031",
+      "id": "qaiser-sip-2027"
+    },
+    {
+      "remote": "2028",
+      "reservation": "9032",
+      "id": "qaiser-sip-2028"
+    },
+    {
+      "remote": "2029",
+      "reservation": "9033",
+      "id": "qaiser-sip-2029"
+    },
+    {
+      "remote": "2030",
+      "reservation": "9034",
+      "id": "qaiser-sip-2030"
+    }
+  ]
+}

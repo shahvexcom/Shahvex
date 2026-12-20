@@ -1,5 +1,6 @@
 "use client";
 
+import { scriptCharacterCount } from "@/lib/script-length";
 import { useEffect, useRef, useState } from "react";
 import {
   CAMPAIGN_SCRIPT_MAX_LENGTH,
@@ -20,7 +21,7 @@ async function readResponse<T>(response: Response): Promise<T> {
 }
 
 export function useCampaignScript(endpoint: string, script: string, active: boolean) {
-  const revision = script.trim();
+  const revision = script.trim() ? script : "";
   const [status, setStatus] = useState<Status>({ script: "" });
   const [attempt, setAttempt] = useState(0);
   const [started, setStarted] = useState(0);
@@ -132,7 +133,7 @@ export function CampaignScriptEditor({
   const sections = state.preview?.settings.scriptSections;
   const populated = campaignScriptSections.filter(([key]) => sections?.[key]);
   const missing = campaignScriptSections.filter(([key]) => key !== "other" && !sections?.[key] && (key !== "faqs" || !(sections?.faqInScript || sections?.faqOutOfScript)));
-  const draftOnly = script.trim().length > ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH;
+  const draftOnly = scriptCharacterCount(script) > ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH;
   const hasHeadings = Boolean((state.processing || (draftOnly && state.preview)) && readCampaignSections(script));
   const extractTime = draftOnly || hasHeadings
     ? "Usually a few seconds."
@@ -144,7 +145,7 @@ export function CampaignScriptEditor({
       <a href="/campaign-script-template.txt" download>Download example script</a>
     </div>
     <label>Paste or type your campaign script
-      <textarea required rows={9} value={script} maxLength={CAMPAIGN_SCRIPT_MAX_LENGTH}
+      <textarea required rows={9} value={script}
         disabled={saving || Boolean(state.upload.name)} onChange={event => onText(event.target.value)} />
     </label>
     <div className="sv-campaign-script-upload">
@@ -156,7 +157,7 @@ export function CampaignScriptEditor({
             event.target.value = "";
           }} />
       </label>
-      <small>TXT, MD, DOCX or PDF · up to 4 MB · {script.length.toLocaleString()} / {CAMPAIGN_SCRIPT_MAX_LENGTH.toLocaleString()} characters</small>
+      <small>TXT, MD, DOCX or PDF · up to 4 MB · {scriptCharacterCount(script).toLocaleString()} / {CAMPAIGN_SCRIPT_MAX_LENGTH.toLocaleString()} characters</small>
     </div>
     {draftOnly && <p role="status">{enabled ? "Uncheck Campaign enabled to save this script as a draft." : "This long script will be saved as a draft."} The current call engine accepts up to {ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH.toLocaleString("en-US")} characters.</p>}
     {(state.upload.name || state.processing || saving) && <div className="sv-campaign-script-status" role="status">

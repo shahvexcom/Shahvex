@@ -1,0 +1,19 @@
+[Unit]
+Description=Dedicated Shahvex SIP and RTP relay
+Requires=wg-quick@wg-hostinger.service shahvex-sip-relay-firewall.service
+After=network-online.target wg-quick@wg-hostinger.service shahvex-sip-relay-firewall.service
+
+[Service]
+User=asterisk
+Group=asterisk
+RuntimeDirectory=shahvex-sip-relay
+StateDirectory=shahvex-sip-relay
+LogsDirectory=shahvex-sip-relay
+ExecStart=/usr/sbin/asterisk -f -C /etc/shahvex-sip-relay/asterisk.conf
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

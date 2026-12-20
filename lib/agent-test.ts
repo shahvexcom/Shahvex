@@ -1,10 +1,11 @@
+import { speechTempo } from "../gateway/speech-tempo.cjs";
+import { scriptText } from "./script-length";
 import { minimumLaurenSpeed, maximumLaurenSpeed } from "../gateway/lauren-playback.cjs";
 import { strictCampaign } from "../gateway/strict-campaign.cjs";
 import { dialerReplyProvider, personalizeDialerIdentity } from "../gateway/dialer-reply-provider.cjs";
 import { rememberQuestions } from "../gateway/question-memory.cjs";
 import "server-only";
 import { z } from "zod";
-import { ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH } from "./campaign-config";
 import { randomUUID } from "node:crypto";
 import { masterConversationPrompt } from "../gateway/conversation-policy.cjs";
 import {
@@ -19,14 +20,14 @@ export const testConfig = z.object({
   goal: z.string().max(4000),
   task: z.string().max(4000),
   instructions: z.string().max(16000),
-  script: z.string().max(16000),
+  script: scriptText,
   knowledge: z.string().max(12000),
   style: z.string().max(2000),
   laurenSpeed: z.number().min(minimumLaurenSpeed).max(maximumLaurenSpeed).optional(),
   replyProvider: z.enum(["ollama", "groq"]).optional(),
 });
 export const vicidialTestConfig = testConfig.extend({
-  script: z.string().max(ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH),
+  script: scriptText,
 });
 export type TestConfig = z.infer<typeof testConfig>;
 
@@ -419,7 +420,9 @@ export function conversationProgress(
 type Session = {
   replyProvider?: "ollama" | "groq";
   groqKey?: string;
+  callingReferences?: (utterance:string)=>{references:{question:string;answer:string}[]};
   transferAnnouncementTurn?: string;
+  lastSipFillerAt?: number;
   awaitingHearingConfirmation?: boolean;
   hearingConfirmed?: boolean;
   nativePresenceAttempted?: boolean;
@@ -481,8 +484,8 @@ export function pruneSessions() {
       sessions.delete(id);
     }
 }
-export function newTest(owner: string, agentId: string, config: TestConfig, groqKey?: string) {
-  const replyProvider = dialerReplyProvider(owner, agentId, config.replyProvider);
+export function newTest(owner: string, agentId: string, config: TestConfig, groqKey?: string, verifiedProvider?: "ollama" | "groq") {
+  const replyProvider = verifiedProvider ?? dialerReplyProvider(owner, agentId, config.replyProvider);
   if (replyProvider === "groq") config = strictCampaign(config.script)
     ? personalizeDialerIdentity({ ...config, voice: "lauren" })
     : personalizeDialerIdentity({ ...config, first: "ai" });
@@ -511,6 +514,14 @@ export function newTest(owner: string, agentId: string, config: TestConfig, groq
   });
   return id;
 }
+function qaiserPocketRequest(path: string, init: RequestInit) {
+  const port = Number(process.env.SHAHVEX_QAISER_POCKET_PORT ?? 8782);
+  return fetch(`http://127.0.0.1:${port}${path}`, {
+    ...init, redirect: "error", cache: "no-store",
+    signal: AbortSignal.any([...(init.signal ? [init.signal] : []), AbortSignal.timeout(45_000)]),
+  });
+}
+
 export async function engine(
   port: number,
   path: string,
@@ -518,9 +529,12 @@ export async function engine(
 ) {
   if (process.env.SHAHVEX_PC_AI_URL)
     return (await import("./pc-ai-engine")).pcAiEngine(port, path, init);
+  if (port === 8766 && process.env.SHAHVEX_QAISER_STT_PORT)
+    port = Number(process.env.SHAHVEX_QAISER_STT_PORT);
   let isLauren = false;
   // Independent clone service leaves the running Lissa model and cache untouched.
   if (port === 8767 && path === "/voices") {
+    if (process.env.SHAHVEX_QAISER_TTS === "pocket") return qaiserPocketRequest(path, init);
     const catalogs = await Promise.allSettled(
       [8767, 8780].map(async (servicePort) => {
         const response = await fetch(`http://127.0.0.1:${servicePort}/voices`, {
@@ -563,6 +577,8 @@ export async function engine(
           ? new TextDecoder().decode(init.body)
           : undefined;
     const voice = body ? JSON.parse(body).voice_id : undefined;
+    if (voice === "lauren" && process.env.SHAHVEX_QAISER_TTS === "pocket")
+      return qaiserPocketRequest(path, init);
     if (["emma", "olivia", "lauren"].includes(voice)) port = 8780;
     isLauren = voice === "lauren";
   }
@@ -610,7 +626,6 @@ export async function engine(
     tempo <= 1.2 &&
     !process.env.VERCEL
   ) {
-    const { speechTempo } = await import("../gateway/speech-tempo.cjs");
     return speechTempo(response, tempo, init.signal || undefined);
   }
   return response;
@@ -677,6 +692,13 @@ export async function warmSelectedVoice(voice: string, signal?: AbortSignal) {
   const existing = signal ? undefined : warmups.get(voice);
   if (existing) return existing;
   const warm = (async () => {
+    if (voice === "lauren" && process.env.SHAHVEX_QAISER_TTS === "pocket") {
+      const response = await qaiserPocketRequest("/health", { signal });
+      if (!response.ok) { await response.body?.cancel(); throw Error("Pocket TTS is unavailable"); }
+      if (!(await response.json()).cached_voice_ids?.includes(voice))
+        throw Error("Pocket TTS Lauren is unavailable");
+      return;
+    }
     // Lauren's speaker cache belongs to the clone worker, including through the PC adapter.
     const healthPort =
       voice === "lauren" || (!process.env.SHAHVEX_PC_AI_URL && ["emma", "olivia"].includes(voice))

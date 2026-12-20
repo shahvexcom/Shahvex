@@ -1,0 +1,10 @@
+{
+  "consent":"Would you like me to connect you?",
+  "identity":"I'm an AI voice assistant.",
+  "busy":"Would you like me to end the call now?",
+  "failure":"I couldn't confirm the connection.",
+  "check1":"Are you still there?",
+  "check2":"Can you hear me?",
+  "presence":"Yes, I can hear you.",
+  "fallback":"I don't have verified information about that."
+}

@@ -1,0 +1,6 @@
+{
+  "connection": "office-sip",
+  "capacity": 1,
+  "pilot": true,
+  "agents": []
+}

@@ -1,3 +1,4 @@
+import { testOfficeVicidial } from "./vicidial";
 import { isSameRequestOrigin } from "./request-origin";
 import "server-only";
 import { cookies } from "next/headers";
@@ -264,7 +265,12 @@ export async function postVoip(request: Request, portal: Portal) {
       if (!c.enabled) return reply({ error: "Enable the connection before testing" }, 409);
       let apiVersion="";
       let status = "FAILED", message = "VICIdial verification failed. Check HTTPS access, API credentials and permissions.";
-      try { const result = await testVicidial(c.server_url,c.username,decryptCredential(c.secret_ciphertext)); status = result.status; message = result.message; try{apiVersion=await readVicidialVersion(c.server_url,c.username,decryptCredential(c.secret_ciphertext));}catch{message+=" API version unverified; engineer review required.";} } catch { /* Never expose raw upstream bodies, URLs with credentials, or errors. */ }
+      try { const credential=decryptCredential(c.secret_ciphertext); const campaign=(await client.query(
+        "SELECT external_campaign_id FROM campaign_definitions WHERE connection_id=$1 AND owner_id=$2 AND deleted_at IS NULL AND enabled ORDER BY external_campaign_id LIMIT 1",
+        [c.id,owner])).rows[0]?.external_campaign_id;
+        const result = campaign
+        ? await testOfficeVicidial(c.server_url,c.username,credential,campaign)
+        : await testVicidial(c.server_url,c.username,credential); status = result.status; message = result.message; try{apiVersion=await readVicidialVersion(c.server_url,c.username,decryptCredential(c.secret_ciphertext));}catch{message+=" API version unverified; engineer review required.";} } catch { /* Never expose raw upstream bodies, URLs with credentials, or errors. */ }
       const result = await client.query(`UPDATE voip_connections SET status=$1,status_message=$2,last_tested_at=NOW(),api_version=$6 WHERE id=$3 AND owner_id=$4 AND revision=$5 RETURNING ${publicColumns}`, [status,message,c.id,owner,c.revision,apiVersion]);
       if (!result.rows[0]) return reply({ error: "Configuration changed during verification. Test it again." }, 409);
       return reply({ connection: result.rows[0], verified: status === "CONNECTED" });

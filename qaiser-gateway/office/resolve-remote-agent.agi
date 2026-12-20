@@ -1,0 +1,42 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use DBI;
+
+# Read the actual native allocation on the caller's local Asterisk leg.
+# stdout is reserved for the AGI protocol.
+$|=1;
+my %agi;
+while (<STDIN>) {
+    last if /^\s*$/;
+    $agi{$1}=$2 if /^([\w_]+):\s*(.*?)\s*$/;
+}
+my $caller=$agi{agi_calleridname} // '';
+my ($lead,$campaign)=@ARGV;
+exit 0 unless ($campaign // '') =~ /\A[A-Za-z0-9_-]{2,80}\z/;
+exit 0 unless $caller =~ /\A[A-Za-z0-9_.:-]{4,40}\z/ && ($lead // '') =~ /\A[0-9]{1,12}\z/;
+
+open my $settings,'<','/etc/astguiclient.conf' or exit 0;
+my %config;
+while (<$settings>) {
+    $config{$1}=$2 if /^\s*(VAR(?:DB_(?:server|database|user|pass|port)|server_ip))\s*=>\s*([^\r\n]*?)\s*$/;
+}
+close $settings;
+exit 0 unless $config{VARserver_ip} && $config{VARDB_database} && $config{VARDB_server} && $config{VARDB_user};
+my $port=$config{VARDB_port} || 3306;
+my $db=DBI->connect("DBI:mysql:database=$config{VARDB_database};host=$config{VARDB_server};port=$port;mysql_connect_timeout=2;mysql_read_timeout=2",
+    $config{VARDB_user},$config{VARDB_pass},{RaiseError=>0,PrintError=>0});
+exit 0 unless $db;
+my $matches=$db->selectall_arrayref(q{
+    SELECT live.user FROM vicidial_live_agents live
+    JOIN vicidial_auto_calls active ON active.callerid=live.callerid
+      AND active.campaign_id=live.campaign_id AND active.lead_id=live.lead_id
+    WHERE live.server_ip=? AND live.campaign_id=? AND live.conf_exten='99370'
+      AND live.ra_user REGEXP '^[0-9]{2,12}$' AND live.callerid=? AND live.lead_id=?
+      AND live.user REGEXP '^[0-9]{2,12}$'
+    LIMIT 2
+},undef,$config{VARserver_ip},$campaign,$caller,$lead);
+$db->disconnect;
+exit 0 unless $matches && @$matches==1 && $matches->[0][0] =~ /\A[0-9]{2,12}\z/;
+print "SET VARIABLE SHAHVEX_REMOTE_AGENT $matches->[0][0]\n";
+scalar <STDIN>;

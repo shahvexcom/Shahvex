@@ -130,3 +130,52 @@
 .sv-script-accordion-empty ul{margin:8px 0;padding-left:30px;font-size:.9rem}
 .sv-campaign-call-controls{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));min-width:0;margin:0;padding:12px;border:1px solid #ead6bf;border-radius:10px}
 .sv-campaign-call-controls legend{padding:0 7px;font-weight:650}
+
+.sv-sip-script textarea, .sv-sip-script-dialog textarea { width:100%; min-width:0; box-sizing:border-box; border:1px solid #ddcec0; border-radius:12px; padding:1rem; color:inherit; background:transparent; line-height:1.55; resize:vertical; }
+.sv-sip-script details { margin:.9rem 0; overflow-wrap:anywhere; }
+.sv-sip-script-version { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.6rem; padding:.45rem 0; }
+.sv-sip-script-preview { white-space:pre-wrap; overflow-wrap:anywhere; max-height:60dvh; overflow:auto; border:1px solid #ddcec0; border-radius:12px; padding:1rem; }
+.sv-sip-script-dialog { width:min(calc(100% - 1.5rem),1000px); max-height:calc(100dvh - 1.5rem); border:1px solid #ddcec0; border-radius:16px; padding:clamp(.6rem,2vw,1.5rem); color:#554333; background:#fffaf3; }
+.sv-sip-script-dialog textarea { min-height:55dvh; }
+.sv-sip-script-dialog::backdrop { background:#30231588; }
+.sv-calling-script-dialog { width:min(1200px,calc(100% - 1rem)); height:calc(100dvh - 1rem); max-height:none; margin:auto; padding:clamp(.7rem,2vw,1.5rem); border:1px solid #e5d2bc; border-radius:16px; background:#fff8ef; color:#523925; overflow:auto; box-shadow:0 20px 80px #4d30294a; }
+.sv-calling-script-dialog::backdrop { background:#42352d80; backdrop-filter:blur(4px); }
+.sv-calling-script-dialog header,.sv-calling-script-dialog footer { display:flex; justify-content:space-between; gap:.65rem; align-items:center; flex-wrap:wrap; }
+.sv-calling-script-dialog label { display:grid; gap:.5rem; margin-top:1rem; }
+.sv-calling-script-dialog textarea { width:100%; height:55dvh; min-height:160px; box-sizing:border-box; padding:1rem; resize:vertical; border:1px solid #ddc8b3; border-radius:10px; background:#fffdf8; color:inherit; font:inherit; }
+dialog:has(.sv-calling-profile-form) { max-width:min(860px,calc(100% - .8rem)); background:#fff7ee; color:#523925; border:1px solid #e6cfb7; border-radius:16px; box-shadow:0 20px 80px #4d30294a; }
+dialog:has(.sv-calling-profile-form)::backdrop { background:#42352d80; backdrop-filter:blur(4px); }
+.sv-calling-profile-form { padding:clamp(.6rem,2vw,1rem); background:#fffcf7; }
+.sv-calling-profile-form img { border-radius:12px; object-fit:cover; }
+.sv-calling-profile-form .sv-campaign-fields label { min-width:0; margin:.35rem 0; }
+
+.sv-campaign-account {
+  display:flex; flex-wrap:wrap; align-items:flex-end; gap:10px 22px;
+  padding:16px 20px; margin:0 0 22px; border:1px solid #e6d5c5;
+  border-radius:14px; background:#fffcf7; color:#523925;
+}
+.sv-campaign-account label {
+  display:grid; gap:8px; flex:1 1 300px; min-width:0; font-size:13px; font-weight:600;
+}
+.sv-account-picker { position:relative; min-width:0; }
+.sv-account-picker svg {
+  position:absolute; top:50%; transform:translateY(-50%); pointer-events:none;
+  color:#94542c; font-size:17px;
+}
+.sv-account-picker svg:first-child { left:14px; }
+.sv-account-picker svg:last-child { right:14px; }
+.sv-account-picker select {
+  appearance:none; box-sizing:border-box; width:100%; height:46px; padding:0 42px;
+  background:white; border:1px solid #d7bfa8; border-radius:10px; cursor:pointer;
+  color:inherit; font:inherit; font-size:15px; text-overflow:ellipsis;
+}
+.sv-account-picker select:hover { border-color:#ad7246; }
+.sv-account-picker select:focus-visible { outline:2px solid #995129; outline-offset:2px; }
+.sv-campaign-account small {
+  flex:2 1 320px; min-width:0; overflow-wrap:anywhere; font-size:13px;
+  line-height:20px; color:#735d4c; padding-block:13px;
+}
+@media(max-width:760px) {
+  .sv-campaign-account { padding:14px; }
+  .sv-campaign-account small { flex-basis:100%; padding:0; }
+}

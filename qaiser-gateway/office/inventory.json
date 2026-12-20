@@ -1,0 +1,18 @@
+{
+  "connection": "20e610c4-2df2-411c-8405-bcf23baebf05",
+  "campaign": "FECPL",
+  "campaignDefinitionId": "ae2c59ce-a52e-44e5-b164-457aa9ab1e45",
+  "previousCampaign": "DIALER",
+  "agents": [
+    {"remote":"78601","audio":"3531","reservation":"9040","id":"b740b891-c977-4206-8b1b-f31b0d4370ab","name":"Zulekha mayi"},
+    {"remote":"78602","audio":"3532","reservation":"9041","id":"d53cb787-0cc3-4962-89ca-ba635f90e13e","name":"Lauren"},
+    {"remote":"78603","audio":"3533","reservation":"9042","id":"22d70a05-8e55-4f55-bd33-46acb28972d3","name":"Ayesha"},
+    {"remote":"78604","audio":"3534","reservation":"9043","id":"4d2dc8ec-a22c-45d5-b31f-277ce71b4921","name":"Sarah"},
+    {"remote":"78605","audio":"3535","reservation":"9044","id":"b7b6040e-4b59-499f-8494-488f3e235e0c","name":"Emily"},
+    {"remote":"78606","audio":"3536","reservation":"9045","id":"08f7b867-d6d6-44f2-9547-20c29f8319f3","name":"Sophia"},
+    {"remote":"78607","audio":"3537","reservation":"9046","id":"0ea7d50a-a288-4527-83aa-2dc4ed3a7fc6","name":"Amelia"},
+    {"remote":"78608","audio":"3538","reservation":"9047","id":"3fb6627d-cb8b-4ad8-a67e-04814099869e","name":"Hannah"},
+    {"remote":"78609","audio":"3539","reservation":"9048","id":"35e9b141-fcdd-4ea0-9f19-f55131d01bf5","name":"Grace"},
+    {"remote":"78610","audio":"3540","reservation":"9049","id":"78d5e205-233f-4a1d-8830-83e364e566fa","name":"Chloe"}
+  ]
+}

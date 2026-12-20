@@ -1,0 +1,31 @@
+{
+  "connection": "qaiser-sip",
+  "capacity": 5,
+  "agents": [
+    {
+      "destination": "9030",
+      "id": "qaiser-sip-2026",
+      "enabled": false
+    },
+    {
+      "destination": "9031",
+      "id": "qaiser-sip-2027",
+      "enabled": false
+    },
+    {
+      "destination": "9032",
+      "id": "qaiser-sip-2028",
+      "enabled": false
+    },
+    {
+      "destination": "9033",
+      "id": "qaiser-sip-2029",
+      "enabled": false
+    },
+    {
+      "destination": "9034",
+      "id": "qaiser-sip-2030",
+      "enabled": false
+    }
+  ]
+}

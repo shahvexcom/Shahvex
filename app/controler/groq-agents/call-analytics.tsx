@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AdminSkeleton } from "@/app/components/admin-skeleton";
 import { outcomes } from "./outcomes";
 import styles from "./page.module.css";
 
@@ -81,7 +80,7 @@ function CallDurationChart({ rows }: { rows: CallCount[] }) {
   }
   const candles = [...days.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(-14);
   const scale = Math.max(1, ...candles.map(([, day]) => day.high));
-  return <section className={styles.analyticsChart}>
+  return <section className={`admin-card dashboard-chart-card ${styles.analyticsChart}`}>
     <h3>Daily call duration</h3>
     <p className={styles.usageNote}>Last 14 days with calls · first, shortest, longest and last call duration (PKT)</p>
     {candles.length ? <div className={styles.candlePlot}>
@@ -133,21 +132,23 @@ export function CallAnalytics() {
   const totalTokens = groups.reduce((sum, group) => sum + (group.tokens ?? 0), 0);
   const counts = new Map<Outcome, number>();
   for (const row of filtered) counts.set(row.outcome, (counts.get(row.outcome) ?? 0) + row.calls);
-  let nextAngle = 0;
-  const slices = Array.from(counts).sort((a, b) => b[1] - a[1]).map(([outcome, calls]) => {
-    const start = nextAngle;
-    nextAngle += calls;
-    return { outcome, calls, color: colors[outcome] ?? "#687789",
-      start: start / totalCalls * 360, end: nextAngle / totalCalls * 360 };
-  });
+  let cumulativeCalls = 0;
+  const slices: { outcome: Outcome; calls: number; color: string; start: number; end: number }[] = [];
+  for (const [outcome,calls] of Array.from(counts).sort((a,b) => b[1]-a[1])) {
+    const start = cumulativeCalls / totalCalls * 360;
+    cumulativeCalls += calls;
+    slices.push({ outcome, calls, color: colors[outcome] ?? "#687789",
+      start, end: cumulativeCalls / totalCalls * 360 });
+  }
   const pie = slices.map(slice => `${slice.color} ${slice.start}deg ${slice.end}deg`).join(", ");
 
   const activeSlice = slices.find(slice => slice.outcome === hovered);
 
+  if (!error && !rows?.some(row => row.calls > 0)) return null;
+  if (!error && (!rows || rows.length === 0)) return null;
   return <section className={styles.panel} aria-labelledby="groq-analytics-title">
     <div className={styles.sectionHeader}><h2 id="groq-analytics-title">Call analytics</h2></div>
     {error && <p role="alert">{error}</p>}
-    {!rows && !error && <AdminSkeleton rows={4} label="Loading call analytics" compact />}
     {rows && <>
       <div className={styles.historyFilters}>
         <label>Connection
@@ -176,7 +177,7 @@ export function CallAnalytics() {
           </select>
         </label>
         <div className={styles.analyticsCharts}>
-        <section className={styles.analyticsChart}>
+        <section className={`admin-card dashboard-chart-card ${styles.analyticsChart}`}>
           <h3>Call outcomes</h3>
           <p className={styles.usageNote}>{integer.format(totalCalls)} finished campaign calls</p>
           <div className={styles.analyticsOverview}>
@@ -204,7 +205,7 @@ export function CallAnalytics() {
           </div>
         </section>
         <CallDurationChart rows={filtered} />
-        <section className={styles.analyticsChart}>
+        <section className={`admin-card dashboard-chart-card ${styles.analyticsChart}`}>
           <h3>Call volume by {dimensions[dimension].toLowerCase()}</h3>
           <ul className={styles.volumeBars}>
             {groups.slice(0, 10).map(group => <li key={group.id}>
@@ -222,17 +223,17 @@ export function CallAnalytics() {
           <table className={styles.historyTable}>
             <thead><tr>
               <th scope="col">{dimensions[dimension]}</th><th scope="col">Calls</th><th scope="col">Call share</th>
-              <th scope="col">Groq requests</th><th scope="col">Tracked tokens</th><th scope="col">Token share</th>
+              <th scope="col">Model requests</th><th scope="col">Tracked tokens</th><th scope="col">Token share</th>
             </tr></thead>
             <tbody>{groups.map(group => <tr key={group.id}>
               <th scope="row">{group.name}</th><td>{integer.format(group.calls)}</td>
               <td>{share(group.calls, totalCalls)}</td><td>{integer.format(group.requests)}</td>
-              <td>{group.tokens === null ? "—" : integer.format(group.tokens)}</td>
-              <td>{group.tokens === null || !totalTokens ? "—" : share(group.tokens, totalTokens)}</td>
+              <td>{group.tokens === null ? "Not tracked" : integer.format(group.tokens)}</td>
+              <td>{group.tokens === null || !totalTokens ? "Not tracked" : share(group.tokens, totalTokens)}</td>
             </tr>)}</tbody>
           </table>
         </div>
-        <p className={styles.usageNote}>Percentages use the selected calls and tracked Groq tokens.</p>
+        <p className={styles.usageNote}>Percentages use the selected calls and tracked model tokens.</p>
       </>}
     </>}
   </section>;

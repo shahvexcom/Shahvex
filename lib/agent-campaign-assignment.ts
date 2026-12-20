@@ -5,8 +5,20 @@ export async function saveAgentCampaign(tx:Pick<PoolClient,'query'>,agentId:stri
  if(campaignId===undefined)return;
  await tx.query('SELECT id FROM agents WHERE id=$1 FOR UPDATE',[agentId]);
  if((await tx.query('SELECT agent_id FROM ai_agent_runtime_states WHERE agent_id=$1 AND call_id IS NOT NULL',[agentId])).rows.length)throw Error('Finish the active call before changing campaign assignment');
- if(!campaignId){await tx.query('DELETE FROM campaign_agent_assignments WHERE agent_id=$1 AND owner_id=$2',[agentId,owner]);await tx.query("UPDATE voip_agent_assignments SET campaign_id='',updated_at=NOW() WHERE agent_id=$1 AND owner_id=$2",[agentId,owner]);return;}
  const existing=(await tx.query('SELECT campaign_id,owner_id FROM campaign_agent_assignments WHERE agent_id=$1',[agentId])).rows[0];
+ if(process.env.SHAHVEX_SIP_DYNAMIC_ASSIGNMENTS==='1'){
+  const store=await import('../gateway/sip-campaign-assignment.cjs');
+  if((await store.sipIdentities(tx,[agentId])).has(agentId)){
+   if(existing?.campaign_id===campaignId&&existing.owner_id===owner)return;
+   const target=campaignId||existing?.campaign_id;
+   if(!target)return;
+   const {rows:[campaign]}=await tx.query('SELECT * FROM campaign_definitions WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL FOR SHARE',[target,owner]);
+   if(!campaign)throw Error('Select an owned campaign');
+   await store.changeSipAssignment(tx,{agentId,owner,campaign,remove:!campaignId,expected:existing?.campaign_id??null,routes:await store.routesForAssignment(tx,owner,[agentId])});
+   return;
+  }
+ }
+ if(!campaignId){await tx.query('DELETE FROM campaign_agent_assignments WHERE agent_id=$1 AND owner_id=$2',[agentId,owner]);await tx.query("UPDATE voip_agent_assignments SET campaign_id='',updated_at=NOW() WHERE agent_id=$1 AND owner_id=$2",[agentId,owner]);return;}
  if(existing&&(existing.campaign_id!==campaignId||existing.owner_id!==owner))throw Error('An agent can belong to only one campaign. Remove its current assignment first.');
  // Profile saves must not re-enable paused intake or rewrite its dedicated route.
  if(existing?.campaign_id===campaignId&&existing.owner_id===owner)return;

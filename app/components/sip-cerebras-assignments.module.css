@@ -1,0 +1,19 @@
+.form { display: grid; gap: 1rem; margin-top: .8rem; color: #38291f; }
+.columns { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 1rem; }
+.panel { min-width: 0; margin: 0; padding: .85rem; border: 1px solid #ead9c7; border-radius: .85rem; background: #fff9f2; }
+.panel legend { padding: 0 .4rem; font-weight: 700; }
+.panel p, .footer span, .agent small { color: #705e53; font-size: .82rem; }
+.tools { display: flex; gap: .5rem; margin-bottom: .6rem; }
+.tools input { flex: 1; min-width: 0; }
+.agents { display: grid; gap: .35rem; max-height: 19rem; overflow-y: auto; padding-right: .15rem; }
+.agent { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .45rem; border-radius: .6rem; background: #fff; border: 1px solid #f0e6db; }
+.agent label, .check { display: flex; align-items: center; gap: .5rem; }
+.agent small { display: block; margin-top: .2rem; }
+.agent input, .check input { width: auto; flex: 0 0 auto; }
+.check { margin: .55rem 0; }
+.keyFields, .keyFields label { display: grid; gap: .4rem; }
+.footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem; }
+@media (max-width: 650px) {
+  .columns { grid-template-columns: 1fr; }
+  .agents { max-height: 12rem; }
+}

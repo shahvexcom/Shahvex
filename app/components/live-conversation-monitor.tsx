@@ -7,9 +7,11 @@ import { FiActivity, FiArrowLeft, FiCheckCircle, FiHeadphones, FiLayers, FiMessa
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./live-conversation-monitor.css";
 import { LiveCallListener } from "@/lib/live-call-listener";
+import { CallFacts, CallTurn } from "@/app/controler/groq-agents/call-modal-content";
+import modalStyles from "@/app/controler/groq-agents/page.module.css";
 import { LiveMonitorSetup } from "./live-monitor-setup";
 
-type Turn = { role: string; content: string };
+type Turn = { role: string; content: string; at?:string; createdAt?:string };
 type Call = {
   telephony_provider?: string; direct_audio_line?: string; id: string; native_only?:boolean; native_connected?:boolean; agent_avatar?: string; agent_name: string; status: string; conversation_state: string;
   recording_serial?: string; recording_active?: boolean; ai_recording_id?: string; ending_requested?: boolean; ai_leg_released?: boolean;
@@ -83,7 +85,7 @@ function AgentAvatar({ name, url, large = false, live = false }: {name: string; 
   </span>;
 }
 
-export default function LiveConversationMonitor({ portal, focusCallId }: { portal: "admin" | "bpo"; focusCallId?: string }) {
+export default function LiveConversationMonitor({ portal, focusCallId, confirmHangup = false }: { portal: "admin" | "bpo"; focusCallId?: string; confirmHangup?: boolean }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<keyof typeof callFilters>("all");
   const [source, setSource] = useState<"campaign" | "local">("campaign");
@@ -141,10 +143,13 @@ export default function LiveConversationMonitor({ portal, focusCallId }: { porta
   const [nativeUnavailable, setNativeUnavailable] = useState(false);
   const listener = useRef<LiveCallListener | null>(null);
   const [listening, setListening] = useState<{id: string; state: "connecting" | "listening"} | null>(null);
+  const [listenVolume,setListenVolume]=useState(1);
   function toggleListen(target: Call) {
     if (listening?.id === target.id) { listener.current?.stop(); setListening(null); toast("Live listening stopped.",{id:"monitor-listening"}); return; }
     setSelected(target.id);
+    if (confirmHangup && !window.confirm("Confirm the participant consented to live monitoring.")) return;
     listener.current ||= new LiveCallListener();
+    listener.current.setVolume(listenVolume);
     const endpoint = focusCallId ? `/api/admin/groq-console?view=listen&id=${target.id}` :
       `/api/${portal}/live-monitor/${source === "local" ? "local/" : ""}listen?id=${target.id}`;
     void listener.current.start(endpoint, (state, message) => {
@@ -285,29 +290,37 @@ export default function LiveConversationMonitor({ portal, focusCallId }: { porta
     if (error) toast.error(error,{id:"monitor-feed",duration:4000}); else toast.dismiss("monitor-feed");
   },[error]);
   const feedStatus = error ? "Reconnecting" : loading ? "Connecting" : nativeUnavailable ? "VICIdial status unavailable" : "Live updates";
-  if (focusCallId) return <div className="conversation-monitor monitor-focused">
-    {error ? <p role="status">{error}</p> : null}
-    {call ? <section className="monitor-conversation" aria-label="Selected live call">
-      <header className="monitor-conversation-title">
-        <AgentAvatar name={call.agent_name} url={call.agent_avatar} />
-        <div><h2>{call.agent_name}</h2><p>{call.lead_number || "Number unavailable"} · {elapsed(call, now)} · {callStatus(call)}</p></div>
-        {call.status === "ANSWERED" && !handoff && !call.ai_leg_released && !call.ending_requested &&
-          <button className="monitor-listen-button" onClick={() => toggleListen(call)}>
-            <FiHeadphones /> {listening ? "Stop listening" : "Listen live"}
-          </button>}
-      </header>
-      {listening && <p className="monitor-listening-status" role="status">{listening.state === "connecting" ? "Connecting…" : "Customer + agent · microphone off"}</p>}
-      <div className="monitor-messages" role="log" aria-label="Agent and customer messages" tabIndex={0}>
-        {turns.filter(turn => turn.role === "assistant" || turn.role === "user").map((turn, index) =>
-          <article key={index} className={turn.role === "assistant" ? "monitor-agent" : "monitor-customer"}>
-            <div className="monitor-speaker">{turn.role === "assistant" && <AgentAvatar name={call.agent_name} url={call.agent_avatar} />}
-              <strong>{turn.role === "assistant" ? call.agent_name : "Customer"}</strong>
-            </div><p>{turn.content}</p>
-          </article>)}
-        {!turns.length && <p>Waiting for transcript.</p>}<div ref={bottom} />
-      </div>
-    </section> : <p>{loading ? "Opening call…" : "This call is unavailable."}</p>}
-  </div>;
+  if (focusCallId) return call ? <>
+    <div className={modalStyles.callColumns}>
+      <aside className={modalStyles.callSidebar} aria-label="Call information">
+        <CallFacts agentId={call.vicidial_agent_user} campaign={call.external_campaign_id}
+          start={call.created_at} end={call.ended_at} duration={elapsed(call,now)} outcome={callStatus(call)} />
+        <p role="status" className={modalStyles.callFeed}>{error || feedStatus}
+          {call.recording_active && active(call) && <span className={modalStyles.recording}>● REC</span>}</p>
+      </aside>
+      <section className={modalStyles.callChat} aria-label="Conversation transcript">
+        <h3>Conversation transcript</h3>
+        <div className={modalStyles.callChatScroll} role="log" tabIndex={0}>
+          {turns.filter(turn=>["assistant","user"].includes(turn.role)).map((turn,index)=>
+            <CallTurn key={index} name={call.agent_name} avatar={call.agent_avatar}
+              turn={{role:turn.role,text:turn.content,at:turn.at ?? turn.createdAt}} />)}
+          {!turns.length && <p>Waiting for the first conversation turn.</p>}<div ref={bottom} />
+        </div>
+      </section>
+    </div>
+    {active(call) && !call.ending_requested && <footer className={modalStyles.callToolbar}>
+      {call.status === "ANSWERED" && !handoff && !call.ai_leg_released && !error &&
+        <button className="admin-primary" onClick={()=>toggleListen(call)}><FiHeadphones /> {listening?"Stop listening":"Live listen"}</button>}
+      {listening && <>
+        <label>Volume <input type="range" min={0} max={1} step=".05" value={listenVolume} onChange={event=>{
+          const value=Number(event.target.value); setListenVolume(value); listener.current?.setVolume(value);
+        }} /></label>
+        <span role="status">{listening.state==="connecting"?"Connecting audio…":"Listening live · receive only"}</span>
+      </>}
+      {confirmHangup && <button className={`admin-outline ${modalStyles.endCall}`} disabled={!!pending}
+        onClick={()=>{if(window.confirm("End this selected call?")) void control(call,"hangup");}}>End call</button>}
+    </footer>}
+  </> : <p className={modalStyles.callFeed}>{error || (loading ? "Opening call…" : "This call could not be loaded.")}</p>;
   return <main className="conversation-monitor">
     <div className="monitor-shell">
       <header className="monitor-header">

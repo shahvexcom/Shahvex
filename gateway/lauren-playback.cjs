@@ -1,6 +1,7 @@
 'use strict';
 
 const { approvedLaurenFiller } = require('./approved-lauren-fillers.cjs');
+const { speechBoundary } = require('./speech-boundary.cjs');
 const { speechTempo } = require('./speech-tempo.cjs');
 
 const minimumLaurenSpeed = 0.5;
@@ -35,28 +36,34 @@ function previewLines(input) {
   return lines;
 }
 
-function laurenPlayback(engine, speed, delivery, useFillers = true) {
+function laurenPlayback(engine, speed, delivery, useFillers = true, limitThreads = false) {
   return async (port, path, init = {}) => {
     if (port !== 8767 || path !== '/stream' || typeof init.body !== 'string') return engine(port,path,init);
     const input = JSON.parse(init.body);
     if (input.voice_id !== 'lauren') return engine(port,path,init);
     init.signal?.throwIfAborted();
-    const approved = useFillers ? approvedLaurenFiller(input.text) : undefined;
+    const approved = useFillers && process.env.SHAHVEX_QAISER_TTS !== "pocket" ? approvedLaurenFiller(input.text) : undefined;
     const result = approved || await engine(port,path,{
       ...init, body:JSON.stringify({...input,...(delivery && delivery!=='neutral'?{delivery}:{})}),
     });
-    return speechTempo(result,speed,init.signal);
+    return speechTempo(result,speed,init.signal,limitThreads);
   };
 }
 
-function liveScriptPlayback(engine, speech, transfer = false, speed = liveLaurenSpeed) {
+function liveScriptPlayback(engine, speech, transfer = false, speed = liveLaurenSpeed, traceSynthesis = false) {
   const fixedSpeech = transfer
     ? speech.replace(/^(Got it|Thank you|Thanks)\.\s+([A-Z])/i, (_, acknowledgment, initial) => `${acknowledgment}, ${initial.toLowerCase()}`)
     : speech;
+  // Long, validated conversational replies can release a complete first
+  // sentence without waiting for the rest of the utterance to synthesize.
+  const earlyBoundary = process.env.SHAHVEX_QAISER_TTS === 'pocket' &&
+    fixedSpeech.length >= 150 && speechBoundary(fixedSpeech, false, true);
+  const splitReply = earlyBoundary >= 35 && earlyBoundary <= 120 && !fixedSpeech.slice(0, earlyBoundary).includes('?');
   return {
     fixedSpeech,
-    engine: laurenPlayback(engine, speed),
-    continuousFixedSpeech: transfer || speech.includes('?'),
+    engine: laurenPlayback(engine, speed, undefined, true, traceSynthesis),
+    ...(traceSynthesis && {traceSynthesis}),
+    continuousFixedSpeech: transfer || (speech.includes('?') && !splitReply),
     preparedAudio: transfer,
     cacheAudio: true,
     cacheRevision: `lauren-live-script-v1:speed-${speed}`,

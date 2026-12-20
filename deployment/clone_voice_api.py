@@ -1,11 +1,15 @@
 """Independent GPU engine for shared voice clones."""
+import asyncio
 import io
 import json
+import logging
+import time
+from uuid import UUID
 import os
 import sys
 import threading
 import wave
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -24,7 +28,7 @@ import torch
 import transformers.integrations.deepspeed as training_integration
 training_integration.is_deepspeed_available = lambda: False
 import wetext.wetext as normalization
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -40,8 +44,12 @@ def local_snapshot(*args, **kwargs):
 normalization.snapshot_download = local_snapshot
 from cosyvoice.cli.cosyvoice import AutoModel
 
+logger = logging.getLogger("uvicorn.error")
 model = None
 lock = threading.RLock()
+stream_slot = asyncio.Lock()
+stream_requests = 0
+max_stream_requests = 32
 voices = {}
 cached = set()
 DELIVERY_PROMPTS = {
@@ -89,7 +97,8 @@ def lauren_stream_settings(native, enabled):
             decoder.forward = previous_override
 
 
-def pcm(text, voice_id, stopped=None, delivery="neutral"):
+def pcm(text, voice_id, stopped=None, delivery="neutral", trace_id=None, queued=None):
+    queued = time.perf_counter() if queued is None else queued
     if voice_id not in voices:
         raise HTTPException(404, 'Unknown clone voice')
     with lock, torch.inference_mode():
@@ -111,11 +120,26 @@ def pcm(text, voice_id, stopped=None, delivery="neutral"):
             utterance = model.inference_instruct2(text, '', '', zero_shot_spk_id=style_id, stream=True, text_frontend=False)
         else:
             utterance = model.inference_zero_shot(text, '', '', zero_shot_spk_id=cache_id, stream=True, text_frontend=False)
-        with lauren_stream_settings(model.model, voice_id == 'lauren' and stopped is not None), cancellation_scope(model.model, stopped):
-            for item in utterance:
-                if stopped is not None and stopped.is_set():
-                    break
-                yield item['tts_speech'].detach().cpu().squeeze().clamp(-1, 1).mul(32767).to(torch.int16).numpy().tobytes()
+        began = time.perf_counter()
+        first = None
+        size = 0
+        try:
+            with lauren_stream_settings(model.model, voice_id == 'lauren' and stopped is not None), cancellation_scope(model.model, stopped):
+                for item in utterance:
+                    if stopped is not None and stopped.is_set():
+                        if trace_id is None:
+                            break
+                        continue
+                    chunk = item['tts_speech'].detach().cpu().squeeze().clamp(-1, 1).mul(32767).to(torch.int16).numpy().tobytes()
+                    if first is None:
+                        first = round((time.perf_counter() - began) * 1000)
+                    size += len(chunk)
+                    yield chunk
+        finally:
+            if trace_id:
+                logger.info("TTS trace=%s queue_ms=%d first_pcm_ms=%s stream_ms=%d pcm_bytes=%d cancelled=%s",
+                            trace_id, round((began - queued) * 1000), first,
+                            round((time.perf_counter() - began) * 1000), size, stopped.is_set())
 
 
 def voice_reference_dir(voice_id):
@@ -162,11 +186,43 @@ def catalog():
     return {'default_voice': next(iter(voices), None), 'voices': [dict(id=key, name=v['name'], gender=v['gender'], language='English', accent=v['accent'], selectable=True) for key, v in voices.items()]}
 
 
+class QueuedResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        global stream_requests
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            stream_requests -= 1
+
 @app.post('/stream')
-async def stream(request: Speech):
+async def stream(request: Speech, x_shahvex_tts_trace: UUID | None = Header(default=None)):
+    global stream_requests
     if request.voice_id not in voices:
         raise HTTPException(404, 'Unknown clone voice')
-    return StreamingResponse(threaded_pcm(lambda stopped: pcm(request.text, request.voice_id, stopped, request.delivery), cooperative=True), media_type='application/octet-stream', headers={'X-Audio-Format': 'pcm_s16le', 'X-Sample-Rate': '24000', 'X-Channels': '1', 'X-Voice-Delivery': request.delivery if request.voice_id == 'lauren' else 'neutral', 'Cache-Control': 'no-store'})
+    headers = {
+        'X-Audio-Format': 'pcm_s16le', 'X-Sample-Rate': '24000', 'X-Channels': '1',
+        'X-Voice-Delivery': request.delivery if request.voice_id == 'lauren' else 'neutral', 'Cache-Control': 'no-store',
+    }
+    if x_shahvex_tts_trace is None:
+        audio = threaded_pcm(lambda stopped: pcm(request.text, request.voice_id, stopped, request.delivery), cooperative=True)
+        return StreamingResponse(audio, media_type='application/octet-stream', headers=headers)
+    if stream_requests >= max_stream_requests:
+        raise HTTPException(503, 'Speech synthesis queue is full')
+    stream_requests += 1
+    queued = time.perf_counter()
+
+    async def generate():
+        # Wait on the event loop before starting a model worker. The native lock
+        # also protects synchronous synthesis and the final cancellation cleanup.
+        async with stream_slot:
+            audio = threaded_pcm(lambda stopped: pcm(
+                request.text, request.voice_id, stopped, request.delivery, x_shahvex_tts_trace, queued,
+            ), cooperative=True)
+            async with aclosing(audio):
+                async for chunk in audio:
+                    yield chunk
+
+    return QueuedResponse(generate(), media_type='application/octet-stream', headers=headers)
 
 
 def wav(text, voice_id):

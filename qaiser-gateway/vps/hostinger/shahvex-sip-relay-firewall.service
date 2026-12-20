@@ -1,0 +1,11 @@
+[Unit]
+Description=Source restrictions for the dedicated Shahvex relay
+Before=shahvex-sip-relay.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/shahvex-sip-relay/firewall.nft
+
+[Install]
+WantedBy=multi-user.target

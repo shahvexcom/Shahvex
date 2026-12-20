@@ -9,7 +9,7 @@ const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const ts = require('typescript');
 const root = path.resolve(__dirname, '..');
-const allowed = new Set(['agent-context-answer', 'agent-test', 'agent-test-session', 'agent-test-stream', 'agent-test-audio', 'agent-test-speculative', 'agent-script-extraction', 'agent-script-details', 'campaign-config']);
+const allowed = new Set(['agent-context-answer', 'agent-test', 'agent-test-session', 'agent-test-stream', 'agent-test-audio', 'agent-test-speculative', 'agent-script-extraction', 'agent-script-details', 'campaign-config', 'script-length']);
 function loader() {
   const cache = new Map();
   function load(name) {
@@ -32,6 +32,36 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
   const { handleTestSession } = load('agent-test-speculative');
   const json = (status, body) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
   let capacityChanging=false;
+  async function startBoundSession({adapter, route, owner, groqKey}) {
+    if (typeof owner!=='string' || !owner.startsWith('vici-')) throw Error('Invalid transport session owner.');
+    const admission=await adapter.admit(route);
+    try {
+      if (capacityChanging || ai.sessions.size>=maxSessions || [...ai.sessions.values()].some(session=>session.owner===owner))
+        throw Error('Voice worker capacity unavailable.');
+      const config=ai.vicidialTestConfig.parse(admission.workerConfig);
+      const id=ai.newTest(owner,route.id,config,groqKey,admission.provider);
+      const session=ai.sessions.get(id);
+      session.requirePlaybackAck=true;
+      session.callingReferences=admission.context;
+      return { id, revision:admission.revision, callId:admission.callId,
+        async dispatchTurn(action,body,signal,completedTurn) {
+          if (!['listen','turn','ping','playback-complete','interrupt'].includes(action)) throw Error('Unsupported bound-session operation.');
+          const url=new URL('http://127.0.0.1/tester');
+          url.searchParams.set('action',action);
+          url.searchParams.set('id',id);
+          url.searchParams.set('turnId',crypto.randomUUID());
+          return handleTestSession(new Request(url,{method:'POST',body,signal,headers:{...(typeof body==='string' && {'content-type':'application/json'}),...(completedTurn && {'x-shahvex-completed-turn':completedTurn})}}),owner,true);
+        },
+        async close() {
+          const current=ai.sessions.get(id);
+          current?.abort?.abort();
+          if(current?.busy) await current.finished;
+          ai.sessions.delete(id);
+          return admission.release();
+        },
+      };
+    } catch(error) {admission.release();throw error;}
+  }
   async function dispatch(request) {
     const got = Buffer.from(request.headers.get('x-shahvex-ai-key') || '');
     const expected = Buffer.from(secret);
@@ -87,9 +117,9 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
     // Reclaim abandoned tabs, never a worker that is still running.
     for(const [id,s] of ai.sessions)if(!s.busy && now()-(s.lastSeen || 0)>leaseMs){s.abort?.abort();ai.sessions.delete(id);}
     if (match[1] === 'extract') {
-      if (body.length > 70000) return json(413, { error: 'Script too large' });
+      if (body.length > 1_500_000) return json(413, { error: 'Script too large' });
       let input; try { input = JSON.parse(body.toString()); } catch { return json(400, { error: 'Invalid JSON' }); }
-      if (typeof input.script !== 'string' || input.script.length > 16000) return json(400, { error: 'Invalid script' });
+      try {require('./script-budget.cjs').validateScript(input.script);} catch(error) {return json(400,{error:error.message});}
       try { return json(200, await load('agent-script-extraction').extractAgentScript(owner, input.script, request.signal)); }
       catch { return json(503, { error: 'Script extraction unavailable' }); }
     }
@@ -156,7 +186,7 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
     if (match[1] === 'start') {
       if(capacityChanging)return json(409,{error:'Call capacity is updating; retry shortly'});
       const vicidialOwner = owner.startsWith('vici-') && !owner.startsWith('vici-console-');
-      if (body.length > (vicidialOwner ? 600000 : 70000)) return json(413, { error: 'Configuration too large' });
+      if (body.length > 1_500_000) return json(413, { error: 'Configuration too large' });
       let input; try { input = JSON.parse(body.toString()); } catch { return json(400, { error: 'Invalid JSON' }); }
       const configSchema = vicidialOwner && input.requirePlaybackAck === true && ai.vicidialTestConfig ? ai.vicidialTestConfig : ai.testConfig;
       const parsed = configSchema.safeParse(input.config);
@@ -189,7 +219,7 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
     if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !/^[a-zA-Z0-9_-]{1,80}$/.test(turn)) return json(400, { error: 'Invalid session or turn' });
     const target = new URL('http://127.0.0.1/tester');
     target.searchParams.set('action', match[1]); target.searchParams.set('id', id); target.searchParams.set('turnId', turn);
-    return handleTestSession(new Request(target, { method: 'POST', headers: { 'content-type': request.headers.get('content-type') || 'application/json', 'x-shahvex-completed-turn':request.headers.get('x-shahvex-completed-turn')||'', 'x-shahvex-turn-final':request.headers.get('x-shahvex-turn-final')||'0' }, body, signal: request.signal }), owner, true);
+    return handleTestSession(new Request(target, { method: 'POST', headers: { 'content-type': request.headers.get('content-type') || 'application/json', 'x-shahvex-completed-turn':request.headers.get('x-shahvex-completed-turn')||'', 'x-shahvex-turn-final':request.headers.get('x-shahvex-turn-final')||'0', ...(request.headers.get('x-shahvex-stt-confirmation') === '1' && {'x-shahvex-stt-confirmation':'1'}) }, body, signal: request.signal }), owner, true);
   }
   const server = http.createServer(async (req, res) => {
     const abort = new AbortController();
@@ -203,7 +233,7 @@ function createTesterService({ secret, maxSessions = 1, leaseMs = 90000, now = D
     } catch { if (!res.headersSent) res.writeHead(503, { 'cache-control': 'no-store' }); res.end(); }
   });
   server.requestTimeout = 130000;
-  return { server, dispatch, ...(testHooks ? { sessionStore: ai.sessions } : {}) };
+  return { server, dispatch, startBoundSession, ...(testHooks ? { sessionStore: ai.sessions } : {}) };
 }
 if (require.main === module) {
   // A transport flag on this process would recursively send inference upstream.

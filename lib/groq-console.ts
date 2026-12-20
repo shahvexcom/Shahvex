@@ -1,6 +1,6 @@
 import "server-only";
 import { cookies } from "next/headers";
-import { groqDialerAgentIds, qaiserGroqAgentIds } from "../gateway/dialer-reply-provider.cjs";
+import { groqDialerAgentIds, qaiserGroqAgentIds, dialerReplyProvider } from "../gateway/dialer-reply-provider.cjs";
 import { ADMIN_SESSION_COOKIE, readSession } from "./session";
 import { db } from "./database";
 import { decryptCredential } from "./credential-crypto";
@@ -37,14 +37,14 @@ export async function groqConsoleProfiles(admin: Admin) {
   const { rows } = await (await db({ ensureSchema: false })).query<{
     id: string; name: string; avatar_url: string | null; voice: string; voice_id: string; config: object | null;
     script: string; style: string; first: string; remote_user: string | null; extension: string | null;
-    readiness: string; ready: boolean; connection_id: string; connection: string; campaign_id: string | null; campaign_name: string | null;
+    reply_provider:string; readiness: string; ready: boolean; connection_id: string; connection: string; campaign_id: string | null; campaign_name: string | null;
     server_url: string; username: string; secret_ciphertext: string; bridge_secret_ciphertext: string;
     bridge_url: string;
   }>(`SELECT a.id,a.name,a.avatar_url,a.local_voice_id voice_id,COALESCE(v.name,a.local_voice_id) voice,
       CASE WHEN x.agent_id IS NOT NULL THEN COALESCE(d.script,'') ELSE '' END script,a.conversation_style style,a.speaks_first first,q.config,
       line->>'remoteUser' remote_user,line->>'prefix' extension,
       COALESCE(x.enabled AND q.ready AND c.enabled AND d.enabled AND d.intake_state='RUNNING',FALSE) ready,
-      COALESCE(r.state,'OFFLINE') readiness,c.id connection_id,c.name connection,NULLIF(va.campaign_id,'') campaign_id,d.name campaign_name,
+      a.reply_provider,COALESCE(r.state,'OFFLINE') readiness,c.id connection_id,c.name connection,NULLIF(va.campaign_id,'') campaign_id,d.name campaign_name,
       c.server_url,c.username,c.secret_ciphertext,c.bridge_secret_ciphertext,c.live_config->>'bridgeUrl' bridge_url
     FROM agents a
     JOIN voip_agent_assignments va ON va.agent_id=a.id
@@ -59,6 +59,11 @@ export async function groqConsoleProfiles(admin: Admin) {
     LEFT JOIN ai_agent_runtime_states r ON r.agent_id=a.id
     WHERE a.role='AGENT' AND a.status='APPROVED' AND a.deleted_at IS NULL AND a.reply_provider='groq'
       AND c.deleted_at IS NULL AND ($1::boolean OR c.owner_id=$2)
+      AND NOT (va.direction='INBOUND' AND va.routing_destination ~ '^[0-9]{4}$' AND line IS NULL)
+      ${process.env.SHAHVEX_OFFICE_SIP_CEREBRAS==='1' ? `AND NOT EXISTS (SELECT 1 FROM sip_verified_campaign_routes sip
+        WHERE c.id='20e610c4-2df2-411c-8405-bcf23baebf05' AND sip.connection_id=c.id
+          AND sip.agent_id=a.id AND sip.campaign_id=d.id AND sip.revoked_at IS NULL
+          AND sip.evidence LIKE 'office-sip-cerebras:cutover:%')` : ''}
       AND NOT EXISTS (SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=a.id)
     ORDER BY c.name,c.id,LENGTH(line->>'remoteUser'),line->>'remoteUser',a.name,a.id`, [admin.superAdmin, admin.id]);
   return rows;
@@ -112,8 +117,8 @@ async function connectionStatus(profiles: Profile[]) {
       if (health.testOnly !== false || !Array.isArray(health.streams)) throw Error("Bridge state unavailable");
       return new Set<string>(health.streams.map(stream => stream.callId).filter(id => typeof id === "string"));
     }),
-    (await db({ ensureSchema: false })).query<{ id: string; agent_id: string; lead_number: string; status: string; ai_leg_released: boolean; transfer_status: string }>(
-      `SELECT DISTINCT ON (agent_id) id,agent_id,lead_number,status,ai_leg_released,transfer_status
+    (await db({ ensureSchema: false })).query<{ id: string; agent_id: string; lead_number: string; status: string; started_at: string | null; ai_leg_released: boolean; transfer_status: string; recording_active: boolean }>(
+      `SELECT DISTINCT ON (agent_id) id,agent_id,lead_number,status,COALESCE(answered_at,created_at) started_at,ai_leg_released,transfer_status,recording_active
        FROM agent_calls WHERE agent_id=ANY($1::text[]) AND voip_connection_id=$2
        AND telephony_provider IN ('AUDIOSOCKET','VICIDIAL')
        AND status IN ('INITIATED','RINGING','ANSWERED') AND NOT customer_ended
@@ -130,9 +135,10 @@ async function connectionStatus(profiles: Profile[]) {
           call.status === "ANSWERED" ? "Unlinked" : "Linking";
       return { id: profile.id, name: profile.name, voice: profile.voice, avatar: profile.avatar_url || consoleAvatar(profile.id),
         remote: profile.remote_user, extension: profile.extension,
+        provider: dialerReplyProvider("vici-inventory",profile.id,profile.reply_provider),
         campaignId: profile.campaign_id, campaignName: profile.campaign_name,
         website: profile.ready ? profile.readiness : "Pending",
-        call: call ? { id: call.id, number: call.lead_number } : null,
+        call: call ? { id: call.id, number: call.lead_number, startedAt: call.started_at, status: call.status, recording: call.recording_active } : null,
         native: nativeState.values?.get(`${profile.remote_user}:${profile.extension}:${profile.campaign_id}`) ?? "Unknown",
         nativeAt: nativeState.last, audio: audioStatus, audioAt: mediaState.last };
     }),

@@ -69,6 +69,22 @@ export async function testVicidial(server: string, username: string, secret: str
   if (!verifyVicidialUser(body, username)) throw Error("API authentication/permission verification failed. Enable Agent API Access and view reports for a supported API user.");
   return { status: "CONNECTED", message: "Authenticated read-only API verified. SIP/media routing remains unverified." };
 }
+export async function testOfficeVicidial(server: string, username: string, secret: string, campaign: string) {
+  const body = await vicidialRequest(server, username, secret, {function:"user_details",agent_user:username,stage:"csv",header:"YES"});
+  if (verifyVicidialUser(body, username))
+    return {status:"CONNECTED",message:"Authenticated read-only API verified. SIP/media routing remains unverified."};
+  if (!/^ERROR: NO FUNCTION SPECIFIED\s*$/i.test(body.trim()))
+    throw Error("Office API user verification failed");
+  const presence = await vicidialRequest(server, username, secret, {function:"logged_in_agents",campaigns:campaign,stage:"pipe",header:"YES"});
+  const [header, ...rows] = presence.trim().split(/\r?\n/);
+  const fields = header.toLowerCase().split("|").map(field=>field.trim());
+  const empty = /^ERROR: logged_in_agents NO LOGGED IN AGENTS: ([^|\r\n]+)\|$/i.exec(header);
+  const validRows = ["user","lead_id","campaign_id","status"].every(field=>fields.includes(field)) &&
+    rows.some(row=>row.trim()) && rows.every(row=>row.split("|").length===fields.length);
+  if (!(empty?.[1]===username && !rows.length) && !validRows)
+    throw Error("Office API presence verification failed");
+  return {status:"CONNECTED",message:"Authenticated Office live-agent API verified. SIP/media routing remains unverified."};
+}
 export async function readVicidialVersion(server:string,username:string,secret:string){
   const body=await vicidialRequest(server,username,secret,{function:'version'});
   const match=/^VERSION:\s*([\w.+-]+)\|BUILD:\s*([\w-]+)/.exec(body.trim());

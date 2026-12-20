@@ -1,3 +1,4 @@
+import { nonEmptyScriptText } from "@/lib/script-length";
 import { randomUUID } from "node:crypto";
 import mammoth from "mammoth";
 import * as XLSX from "xlsx";
@@ -109,10 +110,11 @@ export async function POST(request: Request) {
       return Response.json({ message: `Not enough storage. Free ${formatSize(shortfall)} or choose a plan with more storage.` }, { status: 413 });
     }
     const parsedScript = await parse(script, true);
+    if (!nonEmptyScriptText.safeParse(parsedScript.text).success) return Response.json({message:"Enter a script with at most 200,000 Unicode characters."},{status:400});
     const parsedLeads = leads ? await parse(leads) : {headers:[],rows:[]};
     await client.query(
       "INSERT INTO script_assignments (id,agent_id,lead_file_name,script_file_name,lead_file_type,script_file_type,lead_headers,lead_rows,script_text,lead_file_size,script_file_size,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$2)",
-      [randomUUID(), current.agentId, leads?.name || "", script.name, leads?.name.split(".").pop()?.toUpperCase() || "", script.name.split(".").pop()?.toUpperCase() || "FILE", JSON.stringify(parsedLeads.headers), JSON.stringify(parsedLeads.rows), parsedScript.text.slice(0, 100000), leads?.size||0, script.size],
+      [randomUUID(), current.agentId, leads?.name || "", script.name, leads?.name.split(".").pop()?.toUpperCase() || "", script.name.split(".").pop()?.toUpperCase() || "FILE", JSON.stringify(parsedLeads.headers), JSON.stringify(parsedLeads.rows), parsedScript.text, leads?.size||0, script.size],
     );
 
     const profile = await client.query("SELECT name,email FROM agents WHERE id=$1", [current.agentId]);

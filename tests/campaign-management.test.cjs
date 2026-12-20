@@ -1,12 +1,13 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),ts=require('typescript'),crypto=require('node:crypto');
 function load(file,deps={}){const m={exports:{}};new Function('require','module','exports',ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText)(n=>Object.hasOwn(deps,n)?deps[n]:require(n),m,m.exports);return m.exports;}
-const config=load('lib/campaign-config.ts');
+const scriptLength=load('lib/script-length.ts');
+const config=load('lib/campaign-config.ts',{'./script-length':scriptLength});
 test('script extraction derives goal, questions, lead fields and FAQs without invented fields',async()=>{
  const script='Collect name. What is your name? Answer billing FAQs.';
  const extract=load('lib/campaign-script-extraction.ts',{'./campaign-config':config,'./agent-script-extraction':{extractAgentScript:async()=>({goals:['Collect name.'],tasks:[],instructions:[],restrictions:[],conversationFlow:[],knowledge:[],faqs:['Answer billing FAQs.']})},'./agent-test':{engine:async()=>Response.json({message:{content:JSON.stringify({questions:['What is your name?','What is your bank account?'],leadFields:['name','bank account']})}})}});
  const result=await extract.extractCampaignScript('owner',script);assert.equal(result.goal,'Collect name.');assert.deepEqual(result.qualificationQuestions,['What is your name?']);assert.deepEqual(result.requiredLeadFields,['name']);assert.match(result.knowledge,/billing FAQs/);
 });
-function controller(query,extra={}){return load('lib/campaign-controller.ts',{'./request-origin':load('lib/request-origin.ts'),'./agent-campaign-assignment':load('lib/agent-campaign-assignment.ts'),'./vicidial-config':load('lib/vicidial-config.ts'),'./database':{db:async()=>({query,connect:async()=>({query,release(){}})})},'./voip-controller':{principal:async()=> 'owner',controllerAgentSQL:'TRUE'},'./campaign-config':config,'./campaign-script-extraction':{extractCampaignScript:async()=>config.campaignSettings.parse({goal:'Extracted goal',requiredLeadFields:['name']})},'./credential-crypto':{},'./vicidial':{},...extra});}
+function controller(query,extra={}){return load('lib/campaign-controller.ts',{'./script-length':scriptLength,'./verified-sip-campaign':load('lib/verified-sip-campaign.ts'),'./request-origin':load('lib/request-origin.ts'),'./agent-campaign-assignment':load('lib/agent-campaign-assignment.ts'),'./vicidial-config':load('lib/vicidial-config.ts'),'./database':{db:async()=>({query,connect:async()=>({query,release(){}})})},'./voip-controller':{principal:async()=> 'owner',controllerAgentSQL:'TRUE'},'./campaign-config':config,'./campaign-script-extraction':{extractCampaignScript:async()=>config.campaignSettings.parse({goal:'Extracted goal',requiredLeadFields:['name']})},'./credential-crypto':{},'./vicidial':{},...extra});}
 const request=value=>new Request('https://site.example.test/api/admin/campaigns',{method:'POST',headers:{origin:'https://site.example.test'},body:JSON.stringify(value)});
 test('campaign save accepts script alone and persists derived settings rather than manual goal overrides',async()=>{
  let saved;const connection=crypto.randomUUID();
@@ -127,15 +128,15 @@ test('campaign preview runs before saving and only saves the reviewed script rev
 });
 
 test('campaign upload accepts TXT and rejects unreadable or unsupported files', async () => {
- const {readCampaignScriptFile}=load('lib/campaign-script-upload.ts',{'./campaign-config':config});
- assert.equal(await readCampaignScriptFile(new File(['  GOAL\nHelp the caller.\n'],'script.txt')),'GOAL\nHelp the caller.');
+ const {readCampaignScriptFile}=load('lib/campaign-script-upload.ts',{'./campaign-config':config,'./script-length':scriptLength});
+ assert.equal(await readCampaignScriptFile(new File(['  GOAL\nHelp the caller.\n'],'script.txt')),'  GOAL\nHelp the caller.\n');
  await assert.rejects(readCampaignScriptFile(new File(['data'],'file.exe')), /Choose a TXT/);
  await assert.rejects(readCampaignScriptFile(new File(['   '],'empty.md')), /No readable text/);
 });
 
-test('campaigns accept 80,000 characters when enabled and longer scripts as drafts', async () => {
+test('campaigns preserve up to 200,000 Unicode characters and reject overflow', async () => {
  const connectionId=crypto.randomUUID();
- const script='Help the customer. '.repeat(5_000).slice(0,79_999)+'OK';
+ const script=' '+ '🌙'.repeat(199_998)+' ';
  let persisted;
  const api=controller(async(sql,p=[])=>{
   if(sql.startsWith('SELECT id FROM voip_connections'))return {rows:[{id:connectionId}]};
@@ -144,11 +145,36 @@ test('campaigns accept 80,000 characters when enabled and longer scripts as draf
   throw Error(sql);
  });
  const campaign={action:'save-campaign',name:'Long draft',connectionId,externalId:'LONG-DRAFT',script};
- assert.equal((await api.postCampaigns(request({...campaign,enabled:true}),'admin')).status,400);
+ assert.equal((await api.postCampaigns(request({...campaign,script:script+'🌙',enabled:true}),'admin')).status,400);
  assert.equal(persisted,undefined);
- const enabledScript=script.slice(0,80_000);
+ const enabledScript=script;
  assert.equal((await api.postCampaigns(request({...campaign,script:enabledScript,enabled:true}),'admin')).status,201);
  assert.deepEqual(persisted,{enabled:true,script:enabledScript});
  assert.equal((await api.postCampaigns(request({...campaign,enabled:false}),'admin')).status,201);
- assert.deepEqual(persisted,{enabled:false,script:script.trim()});
+ assert.deepEqual(persisted,{enabled:false,script});
+});
+test('VoIP account switch scopes campaigns, groups, connections and assigned agents',async()=>{
+ const api=controller(async(sql,params)=>{
+   assert.equal(params[0],'owner');
+   const id=params.at(-1);
+   if(sql.startsWith('SELECT d.*')){
+     assert.match(sql,/d.connection_id::text=\$4/);
+     return {rows:[{id,connection_id:id,external_campaign_id:'SAME',transfer_in_group:id+'-desk'}]};
+   }
+   if(sql.startsWith('SELECT a.id')){
+     assert.match(sql,/va.connection_id::text<>\$2/);
+     return {rows:['east','west'].map(id=>({id,campaign_id:id}))};
+   }
+   if(sql.includes('FROM voip_connections')){
+     assert.match(sql,/id::text=\$2/);
+     return {rows:[{id}]};
+   }
+   return {rows:[]};
+ });
+ for(const id of ['east','west']){
+   const result=await (await api.getCampaigns(new Request('https://example.test/?connectionId='+id),'admin')).json();
+   assert.deepEqual(result.connections,[{id}]);
+   assert.deepEqual(result.agents.map(a=>a.id),[id]);
+   assert.deepEqual(result.campaigns.map(c=>c.transfer_in_group),[id+'-desk']);
+ }
 });

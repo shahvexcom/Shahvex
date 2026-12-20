@@ -1,0 +1,16 @@
+table inet shahvex_sip_relay {
+    set qaiser_signaling { type ipv4_addr; elements = { 138.201.201.244 }; }
+    set qaiser_media { type ipv4_addr; elements = { 138.201.201.244 }; }
+
+    set office_signaling { type ipv4_addr; }
+    set office_media { type ipv4_addr; }
+
+    chain input {
+        type filter hook input priority -5; policy accept;
+        iifname "eth0" ip daddr 178.104.91.190 udp dport 15060 ip saddr @qaiser_signaling counter accept
+        iifname "eth0" ip daddr 178.104.91.190 udp dport 21000-22000 ip saddr @qaiser_media counter accept
+        iifname "eth0" ip daddr 178.104.91.190 udp dport 15060 ip saddr @office_signaling counter accept
+        iifname "eth0" ip daddr 178.104.91.190 udp dport 21000-22000 ip saddr @office_media counter accept
+        iifname "eth0" ip daddr 178.104.91.190 udp dport { 15060, 21000-22000 } drop
+    }
+}

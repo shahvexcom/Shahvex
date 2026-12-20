@@ -1,4 +1,5 @@
 import mammoth from "mammoth";
+import { scriptCharacterCount } from "./script-length";
 import { CAMPAIGN_SCRIPT_MAX_LENGTH } from "./campaign-config";
 
 export const CAMPAIGN_FILE_MAX_BYTES = 4 * 1024 * 1024;
@@ -25,9 +26,8 @@ export async function readCampaignScriptFile(file: File) {
   } else {
     throw Error("Choose a TXT, MD, DOCX or PDF file.");
   }
-  text = text.trim();
-  if (!text) throw Error("No readable text was found. For a scanned PDF, paste the text or upload a text-based file.");
-  if (text.length > CAMPAIGN_SCRIPT_MAX_LENGTH) {
+  if (!text.trim()) throw Error("No readable text was found. For a scanned PDF, paste the text or upload a text-based file.");
+  if (scriptCharacterCount(text) > CAMPAIGN_SCRIPT_MAX_LENGTH) {
     throw Error(`The extracted script exceeds ${CAMPAIGN_SCRIPT_MAX_LENGTH.toLocaleString("en-US")} characters.`);
   }
   return text;

@@ -1,0 +1,19 @@
+{
+  "id": "qaiser-sip-2026",
+  "destination": "9030",
+  "enabled": false,
+  "recording": true,
+  "campaignId": "REPLACE_WITH_APPROVED_TEST_CAMPAIGN_OR_INTERNAL_ROUTE_ID",
+  "session": {
+    "name": "Shahvex Internal SIP Test",
+    "voice": "lauren",
+    "first": "ai",
+    "goal": "",
+    "task": "",
+    "instructions": "",
+    "script": "Goal: Verify the audio and conversation quality of an internal SIP test.\nTask: Answer simple questions about this test and respond to one general-knowledge question. Ask one question at a time.\nBehaviour: Pause when the participant interrupts and respond to their latest question.\nPitch: On connection, say only \"Hello, this is the Shahvex automated voice test. Can you hear me clearly?\"\nDisclosure: This is an internal test with an automated voice.\nStrict Agent Instructions: Follow the approved FAQ. Answer general-knowledge questions briefly and accurately. If the caller asks you to end the call, say goodbye and end it. For that action, copy this exact rule: End the call when the caller asks you to hang up.\nFAQs: Q: Is this a sales call?\nA: This is an internal voice test.\nQ: What are we testing?\nA: We are checking two-way audio and conversation handling.\nRestrictions: Do not ask for personal details or attempt a transfer.\nHangup: End the call when the caller asks you to hang up.",
+    "knowledge": "",
+    "style": "Professional",
+    "replyProvider": "groq"
+  }
+}

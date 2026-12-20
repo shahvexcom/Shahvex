@@ -1,3 +1,4 @@
+import officeSip from "../qaiser-gateway/office/inventory.json";
 import { dialerReplyProvider, dialerScriptRevision, personalizeDialerIdentity } from "../gateway/dialer-reply-provider.cjs";
 import { liveScriptPlayback } from "../gateway/lauren-playback.cjs";
 import { strictCampaign, scriptedAgeAction } from "../gateway/strict-campaign.cjs";
@@ -102,6 +103,9 @@ export async function startVicidialAgent(
     if (!latest || latest.id !== c.id || latest.revision !== c.revision || latest.campaign_id !== c.campaign_id) {
       throw Error("The VICIdial route changed during startup. Retry from the current campaign.");
     }
+    if (latest.id===officeSip.connection && latest.campaign_id===officeSip.campaign &&
+        officeSip.agents.some(agent=>agent.id===agentId))
+      throw Error("This Office profile uses the dedicated SIP intake controls.");
     const found = await client.query(
       `SELECT a.id,a.name,a.local_voice_id,a.speaks_first,a.conversation_style,a.daily_call_limit,a.reply_provider,
       COALESCE(NULLIF(BTRIM(a.agent_script),''),s.script_text,'') script_text,b.bpo_id,b.is_active,b.dialing_mode
@@ -365,6 +369,11 @@ export async function stopVicidialAgent(
     )
   ).rows[0];
   const c = row;
+  if (c?.id===officeSip.connection && officeSip.agents.some(agent=>agent.id===agentId)) {
+    const assigned=await pool.query("SELECT 1 FROM campaign_agent_assignments WHERE agent_id=$1 AND campaign_id=$2",
+      [agentId,officeSip.campaignDefinitionId]);
+    if (assigned.rowCount) throw Error("Drain this Office profile with the dedicated SIP intake controls.");
+  }
   if (options.disableAssignment)
     await pool.query(
       "UPDATE campaign_agent_assignments SET enabled=FALSE WHERE agent_id=$1",

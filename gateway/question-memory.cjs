@@ -2,7 +2,13 @@
 const key=s=>s.replace(/^\s*(?:sir|ma['’]?am|madam)[, .!]+/i,'').toLowerCase().replace(/^(?:(?:thank you|thanks|great|perfect|okay|ok|so|and|before we finish|coming back to (?:your|the) question)[,:.! ]+)+/g,'').replace(/\b(?:please|currently)\b/g,'').replace(/[^a-z0-9 ]/g,'').replace(/\s+/g,' ').trim();
 const check=s=>/^(?:Are you still there\?|Can you hear me(?: clearly)?\?|Mm-hmm[.!]?)$/i.test(s.trim());
 const courtesy=s=>/\bhow are you|how (?:is|was) your day|can you hear|are you (?:still )?there|(?:is )?my voice clear|audio.*(?:clear|pause)|repeat (?:it|that)|say (?:it|that) again|what you.d like to know|what would you like (?:to ask|me to explain)\b/i.test(s);
-const kind=q=>/\b(?:age|how old|years old|between \d+ and \d+)\b/i.test(q)?'age':/\b(?:your|full|first|last) name\b/i.test(q)?'name':/\b(?:what|which) (?:state|city|country)\b|\bwhere do you (?:live|reside)\b/i.test(q)?'place':/\b(?:which|what) day|morning or afternoon|preferred time|what time\b/i.test(q)?'schedule':/\b(?:may|can|could) I ask|good time|time to talk\b/i.test(q)?'permission':'other';
+const birthDateQuestion = /\b(?:date of birth|birth ?date|birthday|dob|when were you born)\b/i;
+const month = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const day = '(?:0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|(?:thir|four|fif|six|seven|eigh|nine)teenth|twentieth|thirtieth|(?:twenty|thirty)[ -](?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)';
+const year = '(?:18|19|20)\\d{2}|(?:eighteen|nineteen|twenty)[ -](?:oh[ -])?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?)|two thousand(?: (?:and )?(?:one|two|three|four|five|six|seven|eight|nine|ten))?';
+const separator = '[ ,.-]+';
+const birthDateValue = new RegExp('\\b(?:'+month+separator+'(?:'+day+')'+separator+'(?:'+year+')|(?:'+day+')(?: of)?'+separator+month+separator+'(?:'+year+')|(?:'+year+')'+separator+month+separator+'(?:'+day+')|(?:18|19|20)\\d{2}[-/]\\d{1,2}[-/]\\d{1,2}|\\d{1,2}[-/]\\d{1,2}[-/](?:18|19|20)\\d{2})\\b','i');
+const kind=q=>birthDateQuestion.test(q)?'birth-date':/\b(?:age|how old|years old|between \d+ and \d+)\b/i.test(q)?'age':/\b(?:your|full|first|last) name\b/i.test(q)?'name':/\b(?:what|which) (?:state|city|country)\b|\bwhere do you (?:live|reside)\b/i.test(q)?'place':/\b(?:which|what) day|morning or afternoon|preferred time|what time\b/i.test(q)?'schedule':/\b(?:may|can|could) I ask|good time|time to talk\b/i.test(q)?'permission':'other';
 const contextualAffirmation = /^(?:(?:yes|yeah|yep|yup)[,. ]+)?(?:I (am|do|have|can|will|would|could|did)|that['’]s right)[.! ]*$/i;
 function answersAffirmatively(question, text) {
  const match=text.trim().match(contextualAffirmation);
@@ -21,6 +27,7 @@ function usable(question,text){
  if(/\b(?:rather not|prefer not|don't want to|do not want to|not sharing|not saying|that's private|I refuse)\b/i.test(t))return false;
  if(/^(?:(?:yes|yeah|yep|okay|ok)[,.! ]*)?(?:I(?:'m| am) (?:still )?(?:here|listening)|I can hear you|I hear you|go ahead|please continue)[.!? ]*$/i.test(t))return false;
  if(!t||/\?|^(?:what|where|why|who|when|how|are you|do you|can you|could you|hello|hi|hey)\b|\b(?:say again|repeat|didn't catch|don't know|not sure)\b/i.test(t))return false;
+ if(qkind==='birth-date')return birthDateValue.test(t);
  if(/^(?:I(?:'m| am) (?:still )?here|I(?:'m| am) (?:fine|good|well|great|okay|ok|doing well)|my day|thank(?:s| you))/i.test(t))return false;
  if(/^(?:okay|ok|sure|absolutely|yup|hmm|hm|mm|mhm|mm[- ]?hmm)[.! ]*$/i.test(t))return /^(?:are|is|do|does|have|has|can|could|would|will|may)\b/i.test(question) || qkind==='permission';
  if(contextualAffirmation.test(t))return answersAffirmatively(question,t);
@@ -46,7 +53,7 @@ const fields = [
  ['city', 'city', /\bcity\b/i],
  ['state', 'state', /\bstate\b/i],
  ['age', 'age', /\bage\b/i],
- ['birth-date', 'date of birth', /\b(?:date of birth|birth ?date|birthday)\b/i],
+ ['birth-date', 'date of birth', birthDateQuestion, birthDateValue],
  ];
 function questionParts(question) {
  const request = question.match(/^(?:(?:what (?:is|are)|may I (?:know|have)|(?:can|could|would|will) you (?:tell me|give me|provide|share|confirm)|please (?:provide|share|confirm|tell me|give me))\s+(?:your\s+)?)([^?]+)\?/i)?.[1];
@@ -162,5 +169,5 @@ function canonicalQuestion(value,sources){
  const spoken=tokens(question),ranked=sources.filter(source=>digits(source)===digits(question)&&qualifiers(source)===qualifiers(question)).map(source=>{const words=tokens(source),shared=[...words].filter(word=>spoken.has(word)).length;return {source,score:shared/Math.max(1,Math.max(words.size,spoken.size)),shared};}).filter(item=>item.shared>=2&&item.score>=.65).sort((a,b)=>b.score-a.score);
  if(ranked[0]&&(!ranked[1]||ranked[0].score-ranked[1].score>=.2))return ranked[0].source;
 }
-module.exports={questionParts,suppliedParts,missingQuestion,memoryQuestionKey:key,rememberQuestions,canonicalQuestion,answersAffirmatively};
+module.exports={birthDateQuestion,birthDateValue,questionParts,suppliedParts,missingQuestion,memoryQuestionKey:key,rememberQuestions,canonicalQuestion,answersAffirmatively};
 

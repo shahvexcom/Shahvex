@@ -218,8 +218,8 @@ function focusedScript(script, history, { maxEntries = 6, keepSmallFaq = true } 
   return script.slice(0,from).trimEnd()+'\n'+[guidance,...selected].filter(Boolean).join('\n\n')+'\n\n'+script.slice(until).trimStart();
 }
 
-function strictMessages(script, history, event, { includeFullHistory = false, includeFaq = true } = {}) {
-  const focused = focusedScript(script, includeFaq ? history : [], {maxEntries:2,keepSmallFaq:false});
+function strictMessages(script, history, event, { includeFullHistory = false, includeFaq = true, preserveScript = false } = {}) {
+  const focused = preserveScript ? script : focusedScript(script, includeFaq ? history : [], {maxEntries:2,keepSmallFaq:false});
   const sections = strictCampaign(focused);
   const recent = history.slice(-6);
   const earlier = history.slice(0,-6);
@@ -233,7 +233,7 @@ function strictMessages(script, history, event, { includeFullHistory = false, in
   ];
   const parts = ['goal','task','behaviour','restrictions','strict agent instructions','disclosure',
     'pitch','qualification','required lead fields','transfer','hangup','fallback','faqs'];
-  const context = sections ? parts.filter(key=>sections[key])
+  const context = preserveScript ? script : sections ? parts.filter(key=>sections[key])
     .map(key=>`${key.toUpperCase()}\n${sections[key]}`).join('\n\n') : focused;
   return [
     {role:'system',content:

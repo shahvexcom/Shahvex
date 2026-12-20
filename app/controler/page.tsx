@@ -9,7 +9,7 @@ export const metadata = {
   robots: { index: false, follow: false },
 };
 
-export default async function ControlerPage() {
+export default async function ControlerPage({ searchParams }: { searchParams: Promise<{ tab?: string; integration?: string }> }) {
   const session = await readSession(
     (await cookies()).get(ADMIN_SESSION_COOKIE)?.value,
   );
@@ -26,8 +26,11 @@ export default async function ControlerPage() {
     WHERE a.role = 'AGENT' AND a.deleted_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM bpo_created_agents b WHERE b.agent_id=a.id)
     ORDER BY a.created_at DESC`);
+  const { tab, integration } = await searchParams;
   return (
     <AdminControlCenter
+      initialTab={tab}
+      initialIntegration={integration}
       agents={result.rows.map((row) => ({
         ...row,
         created_at: String(row.created_at),

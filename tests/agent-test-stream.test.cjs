@@ -1074,6 +1074,16 @@ test("Groq Lauren removes only long leading quiet PCM and preserves pre-roll and
   });
   assert.deepEqual(output, [...preRoll, ...speaking]);
   assert.ok(timings.indexOf("first-audible-pcm") > timings.indexOf("first-pcm-received"));
+  output.length = 0;
+  await streamAgentReply({
+    messages: [], fixedSpeech: "Sunlight generates electric current. A solar panel converts that energy.", voice: "lauren",
+    cacheRevision: "sip-fixture", pcmFrameBytes: 960, leadingPcmMs: 40,
+    signal: AbortSignal.timeout(3000), onText() {}, timing: async () => {},
+    send: async event => { if (event.type === "pcm") output.push(Buffer.from(event.data, "base64")); },
+    engine: async () => new Response(Buffer.concat([...silence, ...speaking]), { headers: pcmHeaders }),
+  });
+  const compactPhrase = [...preRoll.slice(-2), ...speaking];
+  assert.deepEqual(output, [...compactPhrase, ...compactPhrase]);
 });
 
 test("Lauren can render an answer and follow-up question in one synthesis request", async () => {

@@ -1,0 +1,19 @@
+table inet shahvex_sip_relay
+flush table inet shahvex_sip_relay
+table inet shahvex_sip_relay {
+ chain input {
+  type filter hook input priority -5; policy drop;
+  iifname "lo" accept
+  ct state invalid drop
+  iifname "wg-hostinger" ip saddr 10.78.0.2 ip daddr 10.78.0.1 udp dport {15060,21000-22000} accept
+  iifname "eth0" ip daddr 187.7.74.175 ip saddr 88.99.105.91/32 udp dport 15060 counter accept
+  iifname "eth0" ip daddr 187.7.74.175 ip saddr 88.99.105.91/32 udp dport 21000-22000 counter accept
+  udp dport {15060,21000-22000} counter drop
+  ct state established,related accept
+  meta l4proto {icmp,ipv6-icmp} accept
+  iifname "eth0" ip daddr 187.7.74.175 udp dport 51821 accept
+  iifname "eth0" tcp dport 22 accept
+  iifname "eth0" udp sport 67 udp dport 68 accept
+  iifname "eth0" udp sport 547 udp dport 546 accept
+ }
+}

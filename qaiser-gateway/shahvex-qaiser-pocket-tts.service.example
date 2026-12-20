@@ -1,0 +1,14 @@
+[Unit]
+Description=Shahvex Qaiser SIP Pocket TTS CPU pool
+
+[Service]
+Type=simple
+WorkingDirectory=%h/shahvex/restore/website/Shahvex
+ExecStart=/usr/bin/node qaiser-gateway/pocket-tts.cjs .data/pocket-tts-lauren 8782
+Restart=on-failure
+RestartSec=2
+UMask=0077
+TimeoutStopSec=12
+
+[Install]
+WantedBy=default.target

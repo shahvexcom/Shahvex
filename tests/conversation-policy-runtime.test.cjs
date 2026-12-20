@@ -75,7 +75,8 @@ test('tester warns, ends after repeated harassment, retains early facts and prev
  const original=global.fetch;let llmCalls=0;
  global.fetch=async(url)=>{
   if(String(url).includes('11434')){llmCalls++;throw Error('Conduct must not use model');}
-  return new Response(new Uint8Array(1920).fill(12),{headers:{'x-audio-format':'pcm_s16le','x-sample-rate':'24000','x-channels':'1'}});
+  // Supply a playable synthesized sentence so this exercises conduct, not truncation recovery.
+  return new Response(new Uint8Array(48000).fill(12),{headers:{'x-audio-format':'pcm_s16le','x-sample-rate':'24000','x-channels':'1'}});
  };
  const secret='runtime-conversation-test-'.repeat(3),{dispatch,sessionStore}=createTesterService({secret,testHooks:true});let id;
  const call=(action,body)=>dispatch(new Request('http://local/tester/'+action,{method:'POST',headers:{'x-shahvex-ai-key':secret,'x-shahvex-owner':'runtime-owner','x-shahvex-session':id||'none','x-shahvex-turn':crypto.randomUUID(),'content-type':'application/json'},body:JSON.stringify(body)}));

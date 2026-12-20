@@ -11,7 +11,7 @@ export const outcomes = {
   failed: "Failed",
   transfer_failed: "Transfer failed",
   audio_failed: "Audio failed",
-  groq_rate_limit: "Groq limit reached",
+  groq_rate_limit: "Model limit reached",
   test_passed: "Test passed",
   test_failed: "Test failed",
 } as const;

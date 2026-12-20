@@ -1,0 +1,44 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { openCampaignScripts, compile, pin, unpin, sipMessages } = require('../qaiser-gateway/campaign-scripts.cjs');
+const core = 'Goal: Call test\nTask: Answer\nBehaviour: Listen\nPitch: On connection, say only “Hello.”\nDisclosure: Exact mandatory disclosure.\nStrict agent instructions: Always honor opt-outs.\nFAQs: Mandatory FAQ instruction.\nRestrictions: No transfers.';
+const marker = '\n## Reference FAQ (optional, non-binding)\n';
+test('draft, edit, publish and restore a 200,000 Unicode-character script and pin each admission', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'sip-script-'));
+  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
+  const store = openCampaignScripts(dir,[]);
+  const prefix = core + marker + ('Q: Solar panel\nA: ' + 'x'.repeat(1990) + '\n').repeat(99) + 'Q: Lunar eclipse\nA: ';
+  const source = prefix + '🌙'.repeat(200000 - [...prefix].length);
+  assert.equal([...source].length,200000);
+  const apply = (action, options) => store.save({campaignId:'204',revision:store.view('204').revision,actor:'fixture',action,...options});
+  assert.equal(apply('script-draft',{source}).draft.source,source);
+  const amended = source.replace('Call test','Call demo');
+  assert.equal(apply('script-draft',{source:amended}).draft.source,amended);
+  const first = apply('script-publish',{source:amended}).published;
+  assert.equal(openCampaignScripts(dir,[]).view('204').published.source,amended);
+  const agent = { id:'qaiser-sip-2026',campaignId:'204',scriptMode:'inherited' };
+  const inFlight = store.resolve(agent,'204');
+  const second = apply('script-publish',{source:core}).published;
+  assert.equal(store.resolve(agent,'204').revision,second.id);
+  assert.equal(inFlight.revision,first.id);
+  assert.equal(store.resolve(agent,'205'),undefined);
+  assert.equal(store.resolve({...agent,scriptMode:'override',session:{script:core}},'204').agent.session.script,core);
+  assert.equal(apply('script-restore',{version:first.id}).published.source,amended);
+  pin('fixture',inFlight.compiled);
+  try {
+    const prompt = sipMessages('fixture',core,[{role:'user',content:'What is a lunar eclipse?'}],'',{includeFaq:true});
+    assert.ok(prompt[0].content.includes('Exact mandatory disclosure.'));
+    assert.ok(prompt[0].content.includes('Always honor opt-outs.'));
+    assert.ok(prompt[0].content.includes('Mandatory FAQ instruction.'));
+    assert.ok(prompt[0].content.includes('Lunar eclipse'));
+    assert.ok(!prompt[0].content.includes('Solar panel'));
+    assert.ok(Buffer.byteLength(JSON.stringify(prompt)) < Buffer.byteLength(source)/10);
+    assert.throws(()=>sipMessages('fixture',core,[{role:'user',content:'a'.repeat(49000)}],'',{includeFaq:true}),/context budget/);
+  } finally { unpin('fixture'); }
+  assert.throws(()=>compile(core+'x'.repeat(190000)),/mandatory script exceeds/);
+  assert.throws(()=>compile(source+'z'),/200,000/);
+});

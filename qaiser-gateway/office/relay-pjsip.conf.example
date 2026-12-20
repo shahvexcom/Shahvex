@@ -1,0 +1,23 @@
+; Add only after verifying the Office source. Replace both placeholders.
+[office-public]
+type=endpoint
+transport=public-udp
+context=office-entry
+identify_by=ip
+deny=0.0.0.0/0
+permit=VERIFIED_OFFICE_SIGNALING_IP/32
+disallow=all
+allow=ulaw
+direct_media=no
+allow_transfer=no
+dtmf_mode=rfc4733
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+media_address=187.7.74.175
+bind_rtp_to_media_address=yes
+
+[office-public-identify]
+type=identify
+endpoint=office-public
+match=VERIFIED_OFFICE_SIGNALING_IP/32

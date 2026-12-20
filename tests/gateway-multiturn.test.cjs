@@ -23,7 +23,7 @@ test('ten real-time turns on one HTTP stream: context, interruption, recovery an
     assert.equal(stt,10);assert.equal(tts,10);assert.equal(aborts,1);assert.equal(events.filter(e=>e.type==='turn-error').length,0);
     assert.equal(events.filter(e=>e.type==='cancelled').length,1);
     assert.equal(messages[4].filter(m=>m.role==='assistant').length,3);assert.ok(!JSON.stringify(messages[4]).includes('answer-4'));
-    assert.match(messages[4][0].content,/Jennifer/);assert.ok(messages[4][0].content.endsWith(config.script));
+    assert.match(messages[4][0].content,/Jennifer/);assert.ok(messages[4][0].content.includes(`ASSIGNED SCRIPT:\n${config.script}\nTRUSTED RUNTIME CAPABILITIES:`));
     assert.equal(messages[4].at(-1).content,'question-5');
     const clears=events.map((e,i)=>e.type==='clear'?i:-1).filter(i=>i>=0),cut=clears.at(-1);
     assert.ok(events.slice(cut).filter(e=>e.type==='audio').every(e=>Buffer.from(e.pcm,'base64')[0]===10));

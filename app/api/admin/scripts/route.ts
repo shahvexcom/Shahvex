@@ -1,3 +1,4 @@
+import { nonEmptyScriptText } from "@/lib/script-length";
 import { cookies } from "next/headers";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -10,7 +11,7 @@ import { ADMIN_SESSION_COOKIE, readSession } from "@/lib/session";
 
 export const runtime = "nodejs";
 cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
-const assignmentSchema = z.object({ agentId: z.string().min(1).optional(), agentIds: z.array(z.string().min(1)).min(1).max(100).optional(), leadFileName: z.string().min(1).max(255), scriptFileName: z.string().min(1).max(255), leadFileUrl: z.string().url().optional(), leadFileType: z.string().max(30).optional(), scriptFileUrl: z.string().url().optional(), scriptFileType: z.string().max(30).optional(), headers: z.array(z.string().max(200)).min(1).max(100), rows: z.array(z.array(z.string().max(5000)).max(100)).max(1000), scriptText: z.string().min(1).max(100000) }).refine(data => !!data.agentId || !!data.agentIds?.length, { message: "Select at least one agent." });
+const assignmentSchema = z.object({ agentId: z.string().min(1).optional(), agentIds: z.array(z.string().min(1)).min(1).max(100).optional(), leadFileName: z.string().min(1).max(255), scriptFileName: z.string().min(1).max(255), leadFileUrl: z.string().url().optional(), leadFileType: z.string().max(30).optional(), scriptFileUrl: z.string().url().optional(), scriptFileType: z.string().max(30).optional(), headers: z.array(z.string().max(200)).min(1).max(100), rows: z.array(z.array(z.string().max(5000)).max(100)).max(1000), scriptText: nonEmptyScriptText }).refine(data => !!data.agentId || !!data.agentIds?.length, { message: "Select at least one agent." });
 
 async function admin() { const session = await readSession((await cookies()).get(ADMIN_SESSION_COOKIE)?.value); return session?.role === "ADMIN" ? session : null; }
 const cells = (value: unknown) => String(value ?? "").trim();

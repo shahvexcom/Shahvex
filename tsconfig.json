@@ -84,7 +84,9 @@
     ".next-fast-handoff-final/types/**/*.ts",
     ".next-fast-handoff-final/dev/types/**/*.ts",
     ".next-campaign-save-release/types/**/*.ts",
-    ".next-campaign-save-release/dev/types/**/*.ts"
+    ".next-campaign-save-release/dev/types/**/*.ts",
+    ".next-office-picker-1220/types/**/*.ts",
+    ".next-office-picker-1220/dev/types/**/*.ts"
   ],
   "exclude": [
     "node_modules"

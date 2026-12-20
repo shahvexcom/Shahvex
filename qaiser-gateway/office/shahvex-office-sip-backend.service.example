@@ -1,0 +1,13 @@
+[Unit]
+Description=Shahvex dedicated Office FECPL SIP backend
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/shahvex/restore/website/Shahvex
+EnvironmentFile=%h/.config/shahvex/office-sip.env
+ExecStart=%h/shahvex/restore/runtime/node-v24.22.3-linux-x64/bin/node %h/shahvex/restore/website/Shahvex/qaiser-gateway/backend.cjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true

@@ -1,5 +1,7 @@
 "use client";
 
+import { SCRIPT_MAX_CHARACTERS, scriptCharacterCount } from "@/lib/script-length";
+
 import toast from "react-hot-toast";
 import { useEffect, useState } from "react";
 import { LocalMonitorConnect } from "./local-monitor-connect";
@@ -42,10 +44,11 @@ export function LiveMonitorSetup({ portal }: { portal: "admin" | "bpo" }) {
       <form onSubmit={event => { event.preventDefault(); void save(); }}>
         <p>Save the initial script for your localhost agent here.</p>
         <label htmlFor="monitor-initial-script">Default initial script</label>
-        <textarea id="monitor-initial-script" rows={8} minLength={10} maxLength={16000} required
+        <textarea id="monitor-initial-script" rows={8} minLength={10} required
           disabled={loading || saving} value={script} onChange={event => { setScript(event.target.value); }} />
+        <small>{scriptCharacterCount(script).toLocaleString()} / {SCRIPT_MAX_CHARACTERS.toLocaleString()} characters</small>
         <p>After saving, click Connect localhost to apply the script to your next local call.</p>
-        <button disabled={loading || saving || script.trim().length < 10}>{saving ? "Saving…" : loading ? "Loading…" : "Save initial script"}</button>
+        <button disabled={loading || saving || script.trim().length < 10 || scriptCharacterCount(script)>SCRIPT_MAX_CHARACTERS}>{saving ? "Saving…" : loading ? "Loading…" : "Save initial script"}</button>
         {error && <button type="button" disabled={loading || saving} onClick={() => setRetry(value => value + 1)}>Reload saved script</button>}
       </form>
     </details>

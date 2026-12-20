@@ -1,6 +1,7 @@
 import { z } from "zod";
-export const CAMPAIGN_SCRIPT_MAX_LENGTH = 500_000;
-export const ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH = 80_000;
+import { SCRIPT_MAX_CHARACTERS, scriptText } from "./script-length";
+export const CAMPAIGN_SCRIPT_MAX_LENGTH = SCRIPT_MAX_CHARACTERS;
+export const ENABLED_CAMPAIGN_SCRIPT_MAX_LENGTH = SCRIPT_MAX_CHARACTERS;
 export const CAMPAIGN_AI_EXTRACTION_MAX_LENGTH = 16_000;
 
 export const campaignScriptSections = [
@@ -14,6 +15,8 @@ export const campaignScriptSections = [
 type SectionKey = typeof campaignScriptSections[number][0];
 const sectionAliases = new Map<string, SectionKey>([
  ...campaignScriptSections.map(([key, label]) => [label.toLowerCase(), key] as const),
+ ['opening', 'pitch'], ['greeting', 'pitch'], ['goals', 'goal'], ['objectives', 'goal'], ['tasks', 'task'],
+ ['conversation flow', 'qualification'], ['knowledge', 'other'],
  ['behavior', 'behaviour'], ['instructions', 'instructions'], ['strict instructions', 'instructions'],
  ['qualification questions', 'qualification'], ['qualification scenarios', 'qualification'],
  ['script faqs', 'faqInScript'], ['out of script faqs', 'faqOutOfScript'],
@@ -66,7 +69,7 @@ export const campaignSettings=z.object({
  qualificationQuestions:z.array(z.string().max(1000)).max(40).default([]),requiredLeadFields:z.array(z.string().min(1).max(60)).max(30).default([]),
  transferConditions:z.string().max(4000).default(''),refusalHandling:z.string().max(4000).default(''),endBehavior:z.string().max(4000).default(''),
  disclosure:z.string().max(1000).default(''),recordingNotice:z.string().max(1000).default(''),
- scriptSections:z.partialRecord(z.enum(campaignScriptSections.map(([key])=>key)),z.string().max(CAMPAIGN_SCRIPT_MAX_LENGTH)).optional(),
+ scriptSections:z.partialRecord(z.enum(campaignScriptSections.map(([key])=>key)),scriptText).optional(),
  leadFieldMap:z.record(z.string().max(60),z.string().regex(/^[a-zA-Z][\w]{0,63}$/)).default({}),
  commentLimit:z.number().int().min(80).max(65535).default(255),
  speed:z.literal(1).default(1),pitch:z.literal(0).default(0), // Installed TTS does not advertise these controls.

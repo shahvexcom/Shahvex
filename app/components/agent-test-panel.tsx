@@ -1,4 +1,6 @@
 "use client";
+
+import { SCRIPT_MAX_CHARACTERS, scriptCharacterCount } from "@/lib/script-length";
 import { isListeningSignal } from "../../gateway/conversation-resume.cjs";
 import { interruptionKind } from "../../gateway/conversation-flow.cjs";
 import { useEffect, useRef, useState } from "react";
@@ -1097,7 +1099,7 @@ export function AgentTestPanel({
             mute.current ||
             ctx.state !== "running";
           const step = silence.current.tick(performance.now(), blocked);
-          if (step === 5) {
+          if (step === 4) {
             if (endAfterPlayback.current) {
               stop();
               setStatus("Call ended — no response");
@@ -1335,7 +1337,6 @@ export function AgentTestPanel({
                                 Agent Script
                                 <textarea
                                   rows={9}
-                                  maxLength={16000}
                                   placeholder="Paste the complete agent script: instructions, goals, tasks, business knowledge, FAQs and restrictions."
                                   value={config.script}
                                   onChange={(e) =>
@@ -1345,6 +1346,7 @@ export function AgentTestPanel({
                                     })
                                   }
                                 />
+                                <small>{scriptCharacterCount(config.script).toLocaleString()} / {SCRIPT_MAX_CHARACTERS.toLocaleString()} characters</small>
                               </label>
                               {!remote && (
                                 <section

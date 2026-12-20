@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { applySalutation } from "../gateway/conversation-resume.cjs";
 import { canonicalQuestion } from "../gateway/question-memory.cjs";
 import { isTransferOffer } from "../gateway/handoff-intent.cjs";
@@ -9,7 +10,7 @@ import { createSpeechRenderer } from "../gateway/speech-text.cjs";
 import { speechBoundary } from "../gateway/speech-boundary.cjs";
 import { createEmotionSelector, expressionCapabilityReply, identityVoiceReply } from "../gateway/voice-emotion.cjs";
 type Engine = (port: number, path: string, init?: RequestInit) => Promise<Response>;
-type Options = { cacheRevision?: string; pcmFrameBytes?: number; filterSpeech?: (speech: string) => string; onSpeechPcm?: (speech: string) => void; salutation?: string; allowQuestion?: (speech: string) => boolean; answerOnly?: boolean; requirePurpose?: boolean; responsePrefix?: string; allowRephrase?: boolean; openingAudio?: boolean; preparedAudio?: boolean; cacheAudio?: boolean; maxStatementSentences?: number; outbound?: boolean; completedQuestions?: string[]; introducedName?: string; repetitionRetry?: boolean; allowTimePermission?: boolean; customerText?: string; emotionState?: { turn: number; lastTurn?: number; total?: number }; messages: unknown[]; voice: string; signal: AbortSignal; engine: Engine; send: (event: object) => Promise<void>; timing: (stage: string, details?: object) => Promise<void>; onText: (text: string) => void; phraseStreaming?: boolean; fixedSpeech?: string; continuousFixedSpeech?: boolean };
+type Options = { preparedCampaignAudio?: boolean; traceSynthesis?: boolean; leadingPcmMs?: number; cacheRevision?: string; pcmFrameBytes?: number; filterSpeech?: (speech: string) => string; onSpeechPcm?: (speech: string) => void; salutation?: string; allowQuestion?: (speech: string) => boolean; answerOnly?: boolean; requirePurpose?: boolean; responsePrefix?: string; allowRephrase?: boolean; openingAudio?: boolean; preparedAudio?: boolean; cacheAudio?: boolean; maxStatementSentences?: number; outbound?: boolean; completedQuestions?: string[]; introducedName?: string; repetitionRetry?: boolean; allowTimePermission?: boolean; customerText?: string; emotionState?: { turn: number; lastTurn?: number; total?: number }; messages: unknown[]; voice: string; signal: AbortSignal; engine: Engine; send: (event: object) => Promise<void>; timing: (stage: string, details?: object) => Promise<void>; onText: (text: string) => void; phraseStreaming?: boolean; fixedSpeech?: string; continuousFixedSpeech?: boolean };
 
 // Runtime status is never model-authored dialogue, even when copied from history.
 function withoutInterruptionMarkers(text: string) {
@@ -40,7 +41,7 @@ function purposeStatement(text: string) {
 }
 
 /** A single ordered synthesis worker runs independently of the Ollama reader. */
-export async function streamAgentReply({ salutation, allowQuestion, filterSpeech, onSpeechPcm, answerOnly = false, requirePurpose = false, responsePrefix, allowRephrase = false, messages, voice, signal: turnSignal, engine, send, timing, onText, fixedSpeech, continuousFixedSpeech = false, customerText, emotionState, allowTimePermission = true, completedQuestions = [], maxStatementSentences, outbound=false, introducedName, repetitionRetry = false, openingAudio = false, preparedAudio = false, cacheRevision, pcmFrameBytes = 1920, cacheAudio = process.env.SHAHVEX_TTS_PCM_CACHE === "1", phraseStreaming = (process.env.SHAHVEX_PHRASE_STREAM ?? process.env.SHAHVEX_TEST_PHRASE_STREAM) === "1" }: Options) {
+export async function streamAgentReply({ preparedCampaignAudio = false, traceSynthesis = false, salutation, allowQuestion, filterSpeech, onSpeechPcm, answerOnly = false, requirePurpose = false, responsePrefix, allowRephrase = false, messages, voice, signal: turnSignal, engine, send, timing, onText, fixedSpeech, continuousFixedSpeech = false, customerText, emotionState, allowTimePermission = true, completedQuestions = [], maxStatementSentences, outbound=false, introducedName, repetitionRetry = false, openingAudio = false, preparedAudio = false, cacheRevision, pcmFrameBytes = 1920, leadingPcmMs, cacheAudio = process.env.SHAHVEX_TTS_PCM_CACHE === "1", phraseStreaming = (process.env.SHAHVEX_PHRASE_STREAM ?? process.env.SHAHVEX_TEST_PHRASE_STREAM) === "1" }: Options) {
   const speechAbort = new AbortController();
   const signal = AbortSignal.any([turnSignal, speechAbort.signal]);
   const questionAllowed = (speech: string) => !allowQuestion ||
@@ -83,9 +84,9 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
         const {text, source} = item;
         const index = sentenceIndex++;
         let reported = false;
-        let waitingForVoice = Boolean(cacheRevision && voice === "lauren" && index === 0);
+        let waitingForVoice = Boolean(cacheRevision && voice === "lauren" && (index === 0 || leadingPcmMs !== undefined));
         const leading: Buffer[] = [];
-        const preRollFrames = Math.max(1, Math.ceil(4800 / pcmFrameBytes));
+        const preRollFrames = Math.ceil(48 * (leadingPcmMs ?? 100) / pcmFrameBytes);
         const writePcm = async (frame: Buffer, rate: number) => {
           await send({ type: "pcm", sampleRate: rate, data: frame.toString("base64") });
         };
@@ -100,9 +101,9 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
               return false;
             }
             waitingForVoice = false;
-            // Keep 100 ms ahead of the first strong frame to preserve soft consonants.
+            // Preserve a short lead-in ahead of the first strong frame for soft consonants.
             for (const initial of leading) await writePcm(initial, rate);
-            await timing("first-audible-pcm");
+            if (index === 0) await timing("first-audible-pcm");
             leading.length = 0;
           }
           await writePcm(frame, rate);
@@ -123,53 +124,77 @@ export async function streamAgentReply({ salutation, allowQuestion, filterSpeech
           ? Math.min(700, wordCount * 70) * 48
           : /^how are you doing today[?!.]*$/i.test(text.trim()) ? 3840 : 2;
         for (let attempt = 0; attempt < 3; attempt++) {
-          const version = voice === "lauren" ? "lauren:reference-flow-v1" : voice;
+          const version = voice !== "lauren" ? voice : process.env.SHAHVEX_QAISER_TTS === "pocket"
+            ? "lauren:pocket-18m-2026-10:0febb94a" : "lauren:reference-flow-v1";
           const cacheKey = audioCache.key({text,voice:cacheRevision ? `${version}:${cacheRevision}` : version,emotion});
-          const cachedPcm=cacheAudio?audioCache.get(cacheKey):undefined;
+          const warmedCampaignPcm = preparedCampaignAudio ? openingPcmCache.get(cacheKey) : undefined;
+          const cachedPcm=cacheAudio ? warmedCampaignPcm ?? audioCache.get(cacheKey) : undefined;
           const cached=attempt===0 && cachedPcm && cachedPcm.length>=minimumBytes ? cachedPcm : undefined;
-          const synthesisSignal = AbortSignal.any([signal, AbortSignal.timeout(25000)]);
-          const response = cached ? new Response(cached,{headers:{'x-audio-format':'pcm_s16le','x-sample-rate':'24000','x-channels':'1'}}) : await engine(8767, "/stream", { method: "POST", signal: synthesisSignal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, voice_id: voice, ...(emotion !== "neutral" ? { emotion } : {}) }) });
-          const captured:Uint8Array[]=[];let captureBytes=0;
-          await timing(cached?'tts-cache-hit':'tts-cache-miss',{sentenceIndex:index});
-          if (!response.ok || !response.body) throw Error("CosyVoice streaming synthesis failed");
-          const rate = Number(response.headers.get("x-sample-rate"));
-          if (response.headers.get("x-audio-format") !== "pcm_s16le" || rate !== 24000 || response.headers.get("x-channels") !== "1") { await response.body.cancel(); throw Error("Unexpected CosyVoice PCM format"); }
-          let carry = Buffer.alloc(0), bytes = 0, audible = false;
-          for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-            signal.throwIfAborted(); bytes += chunk.length;
-            if(cacheAudio&&!cached){captureBytes+=chunk.length;if(captureBytes<=audioCache.maxEntryBytes)captured.push(Buffer.from(chunk));else captured.length=0;}
-            if (bytes > 8_000_000) throw Error("Synthesis exceeds audio safety limit");
-            carry = Buffer.concat([carry, chunk]);
-            // Forward 40 ms frames instead of waiting for 100 ms of PCM.
-            while (carry.length >= pcmFrameBytes && bytes >= minimumBytes) {
+          const synthesisAbort = new AbortController();
+          let synthesisTimer: ReturnType<typeof setTimeout> | undefined;
+          const watchSynthesis = (ms: number) => {
+            clearTimeout(synthesisTimer);
+            synthesisTimer = setTimeout(() => {
+              synthesisAbort.abort(new DOMException("Synthesis stopped producing audio", "TimeoutError"));
+            }, ms);
+          };
+          const synthesisSignal = AbortSignal.any([signal, synthesisAbort.signal,
+            AbortSignal.timeout(traceSynthesis ? 45000 : 25000)]);
+          if (traceSynthesis) watchSynthesis(25000);
+          try {
+            const requestId = traceSynthesis && !cached ? randomUUID() : undefined;
+            if (requestId) await timing("tts-synthesis-dispatched", { sentenceIndex: index, requestId });
+            const response = cached ? new Response(cached,{headers:{'x-audio-format':'pcm_s16le','x-sample-rate':'24000','x-channels':'1'}}) : await engine(8767, "/stream", { method: "POST", signal: synthesisSignal, headers: { "Content-Type": "application/json", ...(index === 0 && process.env.SHAHVEX_QAISER_TTS === "pocket" && { "X-Shahvex-TTS-First": "1" }), ...(requestId && { "X-Shahvex-TTS-Trace": requestId }) }, body: JSON.stringify({ text, voice_id: voice, ...(emotion !== "neutral" ? { emotion } : {}) }) });
+            const captured:Uint8Array[]=[];let captureBytes=0;
+            await timing(cached?'tts-cache-hit':'tts-cache-miss',{sentenceIndex:index});
+            if (!response.ok || !response.body) throw Error("Streaming synthesis failed");
+            const rate = Number(response.headers.get("x-sample-rate"));
+            if (response.headers.get("x-audio-format") !== "pcm_s16le" || rate !== 24000 || response.headers.get("x-channels") !== "1") { await response.body.cancel(); throw Error("Unexpected synthesis PCM format"); }
+            const queueHeader = response.headers.get("x-tts-queue-ms");
+            const queueMs = queueHeader === null ? undefined : Number(queueHeader);
+            let carry = Buffer.alloc(0), bytes = 0, audible = false;
+            for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
               signal.throwIfAborted();
-              for (let i = 0; i < pcmFrameBytes && !audible; i += 2) if (Math.abs(carry.readInt16LE(i)) > 3) audible = true;
-              if (firstPCM) { firstPCM = false; await timing("first-pcm-received"); }
-              if (await forwardPcm(carry.subarray(0, pcmFrameBytes), rate)) reportPcm(audible);
-              carry = carry.subarray(pcmFrameBytes);
+              if (traceSynthesis && chunk.length) watchSynthesis(12000);
+              if (requestId && !bytes && chunk.length) await timing("tts-synthesis-first-chunk", { sentenceIndex: index, requestId,
+                ...(Number.isFinite(queueMs) && { queueMs }) });
+              bytes += chunk.length;
+              if(cacheAudio&&!cached){captureBytes+=chunk.length;if(captureBytes<=audioCache.maxEntryBytes)captured.push(Buffer.from(chunk));else captured.length=0;}
+              if (bytes > 8_000_000) throw Error("Synthesis exceeds audio safety limit");
+              carry = Buffer.concat([carry, chunk]);
+              // Forward 40 ms frames instead of waiting for 100 ms of PCM.
+              while (carry.length >= pcmFrameBytes && bytes >= minimumBytes) {
+                signal.throwIfAborted();
+                for (let i = 0; i < pcmFrameBytes && !audible; i += 2) if (Math.abs(carry.readInt16LE(i)) > 3) audible = true;
+                if (firstPCM) { firstPCM = false; await timing("first-pcm-received"); }
+                if (await forwardPcm(carry.subarray(0, pcmFrameBytes), rate)) reportPcm(audible);
+                carry = carry.subarray(pcmFrameBytes);
+              }
             }
+            if (bytes > 0 && bytes < minimumBytes && attempt < 2) {
+              await timing("tts-truncated-retry", { sentenceIndex: index, audioBytes: bytes, attempt: attempt + 1 });
+              continue;
+            }
+            if (bytes < minimumBytes) throw Error("The TTS engine returned empty or truncated audio");
+            if (carry.length % 2) throw Error("Malformed PCM stream");
+            if (carry.length) {
+              signal.throwIfAborted();
+              for (let i = 0; i < carry.length && !audible; i += 2) if (Math.abs(carry.readInt16LE(i)) > 3) audible = true;
+                if (firstPCM) { firstPCM = false; await timing("first-pcm-received"); }
+              if (await forwardPcm(carry, rate)) reportPcm(audible);
+            }
+            if (!bytes || !audible) throw Error("The TTS engine returned empty or silent audio");
+            if (leading.length) {
+              for (const frame of leading) await writePcm(frame, rate);
+              leading.length = 0;
+              reportPcm(audible);
+            }
+            if(cacheAudio&&!cached&&captureBytes<=audioCache.maxEntryBytes){signal.throwIfAborted();audioCache.put(cacheKey,Buffer.concat(captured));}
+            await timing("sentence-synthesis-completed", { sentenceIndex: index, audioBytes: bytes });
+            break;
+          } finally {
+            clearTimeout(synthesisTimer);
           }
-          if (bytes > 0 && bytes < minimumBytes && attempt < 2) {
-            await timing("tts-truncated-retry", { sentenceIndex: index, audioBytes: bytes, attempt: attempt + 1 });
-            continue;
-          }
-          if (bytes < minimumBytes) throw Error("CosyVoice returned empty or truncated audio");
-          if (carry.length % 2) throw Error("Malformed PCM stream");
-          if (carry.length) {
-            signal.throwIfAborted();
-            for (let i = 0; i < carry.length && !audible; i += 2) if (Math.abs(carry.readInt16LE(i)) > 3) audible = true;
-              if (firstPCM) { firstPCM = false; await timing("first-pcm-received"); }
-            if (await forwardPcm(carry, rate)) reportPcm(audible);
-          }
-          if (!bytes || !audible) throw Error("CosyVoice returned empty or silent audio");
-          if (leading.length) {
-            for (const frame of leading) await writePcm(frame, rate);
-            leading.length = 0;
-            reportPcm(audible);
-          }
-          if(cacheAudio&&!cached&&captureBytes<=audioCache.maxEntryBytes){signal.throwIfAborted();audioCache.put(cacheKey,Buffer.concat(captured));}
-          await timing("sentence-synthesis-completed", { sentenceIndex: index, audioBytes: bytes });
-          break;
         }
       }
     } catch (error) { failure = error; speechAbort.abort(error); notify(); }

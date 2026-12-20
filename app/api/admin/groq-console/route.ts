@@ -204,22 +204,25 @@ export async function GET(request: Request) {
   const kind = params.get("kind") ?? "campaign";
   const outcome = params.get("outcome") ?? "";
   const page = z.coerce.number().int().min(1).max(100000).safeParse(params.get("page") ?? "1");
+  const requestedSize = Number(params.get("pageSize"));
+  const pageSize = [10,25,50].includes(requestedSize) ? requestedSize : 20;
+  const search = (params.get("search") ?? "").trim().slice(0,100);
   if (!page.success || !["all", "campaign", "test"].includes(kind) || outcome.length > 80) {
     return json({ error: "Invalid history filter" }, 400);
   }
-  const { rows } = await (await db()).query(`SELECT h.*,a.name,a.avatar_url,
+  const { rows } = await (await db()).query(`SELECT h.*,a.name,a.avatar_url,count(*) OVER ()::int filtered_total,
       u.groq_requests,u.groq_tokens,u.groq_unreported,u.groq_keys,
       to_char(h.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') cursor
     FROM (
       SELECT id,agent_id,created_at started_at,ended_at,lead_number number,
         ${campaignOutcome} outcome,
         conversation_history turns,transcript,COALESCE(ai_recording_id,'')<>'' OR COALESCE(recording_url,'')<>'' AS recording,
-        'campaign' kind,status
+        'campaign' kind,status,NULLIF(external_campaign_id,'') campaign_id,labels.reason end_reason
       FROM agent_calls
       ${campaignOutcomeLabels}
       WHERE agent_id=ANY($1::text[]) AND ${finishedCampaignCall} AND $2 IN ('all','campaign')
       UNION ALL
-      SELECT id::text,agent_id,started_at,ended_at,'' number,CASE WHEN status='PASSED' THEN 'test_passed' ELSE 'test_failed' END,transcript,'',recording IS NOT NULL,'test',status
+      SELECT id::text,agent_id,started_at,ended_at,'' number,CASE WHEN status='PASSED' THEN 'test_passed' ELSE 'test_failed' END,transcript,'',recording IS NOT NULL,'test',status,NULL::text,NULL::text
       FROM groq_console_tests WHERE agent_id=ANY($1::text[]) AND status<>'RUNNING' AND $2 IN ('all','test')
     ) h JOIN agents a ON a.id=h.agent_id
     LEFT JOIN LATERAL (
@@ -229,10 +232,11 @@ export async function GET(request: Request) {
       FROM groq_console_usage_events events LEFT JOIN ai_credentials k ON k.id=events.credential_id
       WHERE events.kind=h.kind AND events.session_id=h.id AND events.agent_id=h.agent_id
     ) u ON true
-    WHERE ($3='' OR h.outcome=$3)
-    ORDER BY h.started_at DESC,h.id DESC LIMIT 21 OFFSET $4`,
-    [agent ? [agent] : ids, kind, outcome, (page.data - 1) * 20]);
-  return json({ calls: rows.slice(0, 20).map(row => ({ ...row, avatar: row.avatar_url || consoleAvatar(row.agent_id) })), more: rows.length > 20 });
+    WHERE ($3='' OR h.outcome=$3 OR h.end_reason=$3 OR ($3='failed' AND h.outcome IN ('test_failed','transfer_failed','audio_failed','groq_rate_limit')))
+      AND ($6='' OR strpos(lower(a.name),lower($6))>0)
+    ORDER BY h.started_at DESC,h.id DESC LIMIT $5 OFFSET $4`,
+    [agent ? [agent] : ids, kind, outcome, (page.data - 1) * pageSize, pageSize + 1, search]);
+  return json({ calls: rows.slice(0, pageSize).map(row => ({ ...row, avatar: row.avatar_url || consoleAvatar(row.agent_id) })), more: rows.length > pageSize, total: rows[0]?.filtered_total ?? 0 });
 }
 
 export async function POST(request: Request) {

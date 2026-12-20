@@ -1,6 +1,5 @@
 "use client";
 import {
-  Fragment,
   FormEvent,
   type ReactNode,
   useCallback,
@@ -8,11 +7,19 @@ import {
   useRef,
   useState,
 } from "react";
-import { FiChevronLeft, FiChevronRight, FiKey, FiPhone } from "react-icons/fi";
+import { FiChevronRight, FiKey, FiPhone, FiX } from "react-icons/fi";
+import Image from "next/image";
 import LiveConversationMonitor from "@/app/components/live-conversation-monitor";
 import styles from "./page.module.css";
 import { AdminSkeleton } from "@/app/components/admin-skeleton";
+import { DashboardKpis } from "@/app/components/dashboard-analytics";
+import { FiActivity } from "react-icons/fi";
+import { callDuration, useCallClock } from "./sip-live-call";
 import { CallAnalytics } from "./call-analytics";
+import { ReadyHistory } from "./ready-history";
+import { CallIdentity } from "./call-modal-content";
+import { AgentStatus, agentStatusPriority, ReadyCarousel } from "./ready-carousel";
+import { sipOutcome, sipOutcomeFilters } from "./ready-outcomes";
 import { outcomes } from "./outcomes";
 import { LaurenSpeed } from "./lauren-speed";
 
@@ -22,6 +29,7 @@ type Profile = {
   name: string;
   avatar: string;
   voice: string;
+  provider?: "ollama" | "groq";
   remote: string | null;
   extension: string | null;
   campaignId: string | null;
@@ -31,7 +39,7 @@ type Profile = {
   nativeAt: string | null;
   audio: string;
   audioAt: string | null;
-  call: { id: string; number: string } | null;
+  call: { id: string; number: string; startedAt?: string | null; status?: string; recording?: boolean } | null;
 };
 type ConnectionGroup = { id: string; name: string; profiles: Profile[] };
 function groupByCampaign(profiles: Profile[]) {
@@ -47,14 +55,17 @@ function groupByCampaign(profiles: Profile[]) {
 type Call = {
   id: string;
   cursor: string;
+  agent_id:string;
+  end_reason?:string;
   name: string;
   avatar: string;
   number: string;
+  campaign_id?: string | null;
   started_at: string;
   ended_at: string | null;
   outcome: string;
   kind: "test" | "campaign";
-  turns: { role: string; content: string }[];
+  turns: { role: string; content: string; at?:string; createdAt?:string }[];
   transcript: string;
   recording: boolean;
   groq_requests:number|null;
@@ -104,30 +115,18 @@ function resetDate(recordedAt:string,reset:string) {
   return new Date(Date.parse(recordedAt)+duration).toISOString();
 }
 
-function UsageCards({ usage, error }: { usage: GroqUsage | null; error: string }) {
-  if (!usage) return error ? <p role="status">{error}</p> : <AdminSkeleton rows={2} label="Loading Groq usage" compact />;
-  const totals = usage.counts;
-  const latest = totals?.assigned_keys === 1 ? usage?.latest : null;
-  const tokens = remainingAllowance(latest?.remaining_tokens, latest?.reset_tokens, latest?.recorded_at, usage?.checkedAt ?? 0);
-  const requests = remainingAllowance(latest?.remaining_requests, latest?.reset_requests, latest?.recorded_at, usage?.checkedAt ?? 0);
-  const cards = [
-    {label:"Estimated Groq cost", value:undefined, display:formatCost(totals?.month_cost), detail:`This month · ${formatCost(totals?.estimated_cost)} all tracked`},
-    {label:"Tracked Groq tokens", value:totals?.today_tokens, detail:`Today · ${formatCount(totals?.total_tokens)} all time`},
-    {label:"Groq API requests", value:totals?.today_requests, detail:`Today · ${formatCount(totals?.total_requests)} all time`},
-    {label:"Calls using Groq", value:totals?.today_calls, detail:`Today · ${formatCount(totals?.total_calls)} live all time · ${formatCount(totals?.total_tests)} tests`},
-    {label:"Assigned Groq keys", value:totals?.assigned_keys, detail:"Across these profiles"},
-    {label:"Minute tokens remaining", value:tokens, detail:(totals?.assigned_keys ?? 0)>1 ? "See usage by key" : tokens === null ? "Awaiting next Groq reading" : "Last reported minute allowance"},
-    {label:"Daily requests remaining", value:requests, detail:(totals?.assigned_keys ?? 0)>1 ? "See usage by key" : requests === null ? "Awaiting next Groq reading" : "Last reported daily allowance"},
-  ];
-  return <section className={styles.usage} aria-label="Groq usage">
-    <div className={styles.usageGrid}>{cards.map(card=><article className={styles.usageCard} key={card.label}>
-      <span>{card.label}</span><strong>{card.display ?? formatCount(card.value)}</strong><small>{card.detail}</small>
-    </article>)}</div>
-    <p>{totals?.first_recorded ? `Tracked since ${time(totals.first_recorded)} PKT.` : "No Groq requests recorded for these profiles yet."}
-      {latest && ` Last limit reading ${time(latest.recorded_at)} PKT.`}
-      {totals && ` Live · ${formatCount(totals.live_requests)} requests, ${formatCount(totals.live_tokens)} tokens. Tests · ${formatCount(totals.test_requests)} requests, ${formatCount(totals.test_tokens)} tokens.`}
-      {!!totals?.unreported && ` ${formatCount(totals.unreported)} requests did not report tokens.`}</p>
-  </section>;
+function AudioOverview({ profiles, usage, statusKnown }: { profiles: Profile[]; usage: GroqUsage | null; statusKnown: boolean }) {
+  const metrics: [string, string | number][] = [];
+  if (statusKnown) {
+    const ready = profiles.filter(profile => !profile.call && profile.website.toUpperCase() === "READY").length;
+    const busy = profiles.filter(profile => profile.call).length;
+    metrics.push(["Ready agents", ready], ["Concurrent calls", busy]);
+  }
+  if (usage?.counts.first_recorded) {
+    metrics.push(["Model requests", usage.counts.total_requests], ["Calls using the model", usage.counts.total_calls]);
+    if (usage.counts.total_tokens != null) metrics.push(["Tracked tokens", formatCount(usage.counts.total_tokens)]);
+  }
+  return metrics.length ? <ReadyCarousel label="KPI cards" kpis><DashboardKpis items={metrics.map(([label,value])=>[<FiActivity key={label}/>,label,value])} /></ReadyCarousel> : null;
 }
 
 type QuotaReading = Pick<KeyUsage,
@@ -156,14 +155,14 @@ function KeyUsageTable({ usage, error }: { usage: GroqUsage | null; error: strin
         recorded_at: data.recorded_at, http_status: sample.status,
       } }));
     } catch (error) {
-      setFeedback(error instanceof Error ? error.message : "Groq quota check unavailable");
+      setFeedback(error instanceof Error ? error.message : "Model quota check failed");
     } finally {
       setBusy("");
     }
   }
   if (!usage) return error ? <p role="status">{error}</p> : <AdminSkeleton rows={5} label="Loading key usage" compact />;
-  if (!usage.keys.length) return <p>No assigned Groq keys.</p>;
-  return <section aria-label="Groq key readings">
+  if (!usage.keys.length) return <p>No assigned API keys.</p>;
+  return <section aria-label="API key readings">
     {error && <p role="status">{error}</p>}
     {feedback && <p role="alert">{feedback}</p>}
     <div className={styles.keyTable}><table>
@@ -182,9 +181,9 @@ function KeyUsageTable({ usage, error }: { usage: GroqUsage | null; error: strin
           (tokens !== null || requests !== null || Boolean(at && now - Date.parse(at) < 60_000));
         const role = cooling ? "Rate limited" : key.in_use ? "In use" : key.primary_key ? "Primary" : key.imported ? "Standby" : "History";
         const rejected = quota.http_status && quota.http_status >= 400 && !limited;
-        const status = limited ? "Rate limited on last check" : rejected ? `Groq HTTP ${quota.http_status}` :
+        const status = limited ? "Rate limited on last check" : rejected ? `Provider HTTP ${quota.http_status}` :
           near(tokens, quota.token_limit) || near(requests, quota.request_limit) ? "Near limit" :
-          tokens !== null || requests !== null ? "Available" : at ? "Quota reading expired or unavailable" : "No quota reading";
+          tokens !== null || requests !== null ? "Available" : at ? "No current quota reading" : "No quota reading";
         return <tr key={key.id}><th scope="row">{key.label}{key.imported && <small>Excel import</small>}</th><td>{formatCount(key.tokens)}{key.unreported > 0 && <small>{formatCount(key.unreported)} requests without token counts</small>}</td><td>{formatCount(key.requests)}</td>
           <td>{formatCount(tokens)}{tokens!==null&&quota.reset_tokens&&<small>Resets {time(resetDate(at!,quota.reset_tokens))} PKT</small>}</td>
           <td>{formatCount(requests)}{requests!==null&&quota.reset_requests&&<small>Resets {time(resetDate(at!,quota.reset_requests))} PKT</small>}</td>
@@ -199,7 +198,7 @@ function KeyUsageTable({ usage, error }: { usage: GroqUsage | null; error: strin
     {!!usage.counts.unattributed_requests && <p className={styles.usageNote}>
       No key recorded for {formatCount(usage.counts.unattributed_requests)} tracked requests ({formatCount(usage.counts.unattributed_tokens)} tokens).
     </p>}
-    <p className={styles.usageNote}>Each quota check sends one small Groq request. Limits can be shared across keys in the same organization. <a href="https://console.groq.com/settings/billing" target="_blank" rel="noreferrer">Groq billing</a></p>
+    <p className={styles.usageNote}>Each quota check sends one small provider request. Limits can be shared across keys in the same organization. <a href="https://console.groq.com/settings/billing" target="_blank" rel="noreferrer">Provider billing</a></p>
   </section>;
 }
 
@@ -294,14 +293,14 @@ function CredentialPanel({ agentId:initialAgent, close }: { agentId:string; clos
       setStatus(`${result.count} backup keys assigned.`);
       setData(await get<Credentials>(new URLSearchParams({ view: "credentials" })));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Could not import Groq keys.");
+      setStatus(error instanceof Error ? error.message : "Could not import API keys.");
     } finally {
       setPending(false);
     }
   }
   async function manage(operation:"edit"|"remove", credentialId:string, fields?:FormData) {
     if (pending) return;
-    if (operation==="remove"&&!window.confirm("Remove this saved Groq key?")) return;
+    if (operation==="remove"&&!window.confirm("Remove this saved API key?")) return;
     setPending(true);
     setStatus("");
     try {
@@ -316,9 +315,9 @@ function CredentialPanel({ agentId:initialAgent, close }: { agentId:string; clos
     finally {setPending(false);}
   }
   return (
-    <section className={styles.panel} aria-label="Groq credentials">
+    <section className={styles.panel} aria-label="API credentials">
       <div className={styles.sectionHeader}>
-        <h2>Groq credential</h2>
+        <h2>API credential</h2>
         <button onClick={close}>Close</button>
       </div>
       {data && <details>
@@ -341,7 +340,7 @@ function CredentialPanel({ agentId:initialAgent, close }: { agentId:string; clos
         <form onSubmit={save} className={styles.credentialForm}>
           <label>Assignment
             <select value={scope} onChange={event=>{setScope(event.target.value as typeof scope);setStatus("");}}>
-              <option value="custom">Custom selection</option><option value="all">All Groq agents</option>
+              <option value="custom">Custom selection</option><option value="all">All Ready Agents</option>
               <option value="campaign">By campaign</option>
             </select>
           </label>
@@ -369,7 +368,7 @@ function CredentialPanel({ agentId:initialAgent, close }: { agentId:string; clos
                 <input name="label" minLength={2} maxLength={80} required />
               </label>
               <label>
-                Groq API key
+                Model API key
                 <input
                   type="password"
                   name="key"
@@ -432,235 +431,86 @@ function CredentialPanel({ agentId:initialAgent, close }: { agentId:string; clos
   );
 }
 
-function ConsoleModal({ title, close, children, compact = false }: { title: string; close: () => void; children: ReactNode; compact?: boolean }) {
+export function ConsoleModal({ title, close, children, compact = false, call = false, summary }: { title: string; close: () => void; children: ReactNode; compact?: boolean; call?:boolean; summary?:ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => {
-    dialog.current?.showModal();
+    const element=dialog.current;
+    const previous=document.activeElement;
+    element?.showModal();
+    return ()=>{clearTimeout(closeTimer.current); if(previous instanceof HTMLElement) previous.focus({preventScroll:true});};
   }, []);
-  return <dialog ref={dialog} className={compact ? `${styles.dialog} ${styles.speedDialog}` : styles.dialog} aria-labelledby="groq-dialog-title" onClose={close}
-    onClick={event => { if (event.target === event.currentTarget) dialog.current?.close(); }}>
+  function dismiss() {
+    const element=dialog.current;
+    if (!element?.open || closeTimer.current) return;
+    if (!call || matchMedia("(prefers-reduced-motion: reduce)").matches) {element.close();return;}
+    element.dataset.closing="true";
+    closeTimer.current=setTimeout(()=>element.close(),160);
+  }
+  return <dialog ref={dialog} className={call ? `${styles.dialog} ${styles.callDialog}` : compact ? `${styles.dialog} ${styles.speedDialog}` : styles.dialog} aria-labelledby="groq-dialog-title" onClose={close}
+    onCancel={event=>{event.preventDefault();dismiss();}}
+    onClick={event => { if (event.target === event.currentTarget) dismiss(); }}>
     <div className={styles.dialogContent}>
-      <div className={styles.sectionHeader}>
-        <h2 id="groq-dialog-title">{title}</h2>
-        <button type="button" onClick={() => dialog.current?.close()}>Close</button>
+      <div className={call ? styles.callDialogHeader : styles.sectionHeader}>
+        <div><h2 id="groq-dialog-title">{title}</h2>{summary}</div>
+        <button type="button" aria-label="Close" onClick={dismiss}>{call ? <FiX aria-hidden="true" /> : "Close"}</button>
       </div>
       {children}
     </div>
   </dialog>;
 }
 
-function History({ agent }: { agent: string }) {
-  const [calls, setCalls] = useState<Call[]>([]);
-  const [more, setMore] = useState(false);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(true);
-  const [open, setOpen] = useState("");
-  const [page, setPage] = useState(1);
-  const [kind, setKind] = useState("all");
-  const [outcome, setOutcome] = useState("");
-  useEffect(() => {
-    const abort = new AbortController();
-    const params = new URLSearchParams({
-      view: "history",
-      kind,
-      outcome,
-      page: String(page),
-    });
-    if (agent) params.set("agent", agent);
-    void get<{ calls: Call[]; more: boolean }>(params, { signal: abort.signal })
-      .then((result) => {
-        if (abort.signal.aborted) return;
-        setCalls(result.calls);
-        setMore(result.more);
-        setError("");
-      })
-      .catch((error) => {
-        if (!abort.signal.aborted) {
-          setCalls([]);
-          setMore(false);
-          setError((error as Error).message);
-        }
-      })
-      .finally(() => {
-        if (!abort.signal.aborted) setBusy(false);
-      });
-    return () => abort.abort();
-  }, [agent, kind, outcome, page]);
-  function navigate(page: number) {
-    setOpen("");
-    setBusy(true);
-    setPage(page);
-  }
-  const previousUnavailable = busy || page === 1;
-  const nextUnavailable = busy || !more;
+const audioFilters = [...sipOutcomeFilters.filter(([value])=>value!=="sip_leg_closed"),
+  ...Object.entries(outcomes).filter(([value])=>!["completed","failed"].includes(value))] as const;
 
-  return (
-    <>
-      {!calls.length && !busy && !error && (
-        <p>No calls or tests match these filters.</p>
-      )}
-      <div className={styles.historyFilters} aria-label="Call history filters">
-        <label>
-          <span>Call type</span>
-          <select
-            value={kind}
-            onChange={(event) => {
-              setKind(event.target.value);
-              setOutcome("");
-              navigate(1);
-            }}
-          >
-            <option value="all">All calls and tests</option>
-            <option value="campaign">Campaign</option>
-            <option value="test">Internal tests</option>
-          </select>
-        </label>
-        <label>
-          <span>Outcome</span>
-          <select
-            value={outcome}
-            onChange={(event) => {
-              setOutcome(event.target.value);
-              navigate(1);
-            }}
-          >
-            <option value="">All outcomes</option>
-            {Object.entries(outcomes).filter(([value]) => kind === "all" || (kind === "test") === value.startsWith("test_"))
-              .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select>
-        </label>
-      </div>
-      <p className={styles.usageNote}>A dash means usage or the key was not recorded for that call.</p>
-      {busy ? <AdminSkeleton rows={5} label="Loading call history" compact /> : <div className={styles.tableWrap}>
-        <table className={styles.historyTable}>
-          <thead>
-            <tr>
-              <th>Agent</th>
-              <th>Number</th>
-              <th>Started (PKT)</th>
-              <th>Duration</th>
-              <th>Groq requests</th><th>Groq tokens</th><th>Groq key</th><th>Outcome</th>
-            </tr>
-          </thead>
-          <tbody>
-            {!busy && calls.map((call) => {
-              const duration = call.ended_at
-                ? Math.max(
-                    0,
-                    Math.round(
-                      (Date.parse(call.ended_at) -
-                        Date.parse(call.started_at)) /
-                        1000,
-                    ),
-                  )
-                : null;
-              const recording = `${endpoint}?view=recording&id=${call.id}&kind=${call.kind}`;
-              return (
-                <Fragment key={call.id}>
-                  <tr>
-                    <td>
-                      <button
-                        className={styles.historyAgent}
-                        aria-expanded={open === call.id}
-                        onClick={() => setOpen(open === call.id ? "" : call.id)}
-                      >
-                        <img src={call.avatar} alt="" />
-                        {call.name}
-                      </button>
-                    </td>
-                    <td>{call.number || "—"}</td>
-                    <td>{time(call.started_at)}</td>
-                    <td>
-                      {duration === null
-                        ? "—"
-                        : `${Math.floor(duration / 60)}m ${duration % 60}s`}
-                    </td>
-                    <td>{formatCount(call.groq_requests)}{call.kind==="test"&&<small className={styles.usageNote}> · Test</small>}</td>
-                    <td>{formatCount(call.groq_tokens)}{call.groq_tokens!==null && call.groq_unreported>0&&<small className={styles.usageNote}> · partial</small>}</td>
-                    <td>{call.groq_keys?.join(", ") || "—"}</td>
-                    <td><span className={styles.outcomeBadge} data-outcome={call.outcome}>{outcomes[call.outcome as keyof typeof outcomes] ?? "Unknown"}</span></td>
-                  </tr>
-                  {open === call.id && (
-                    <tr>
-                      <td colSpan={8}>
-                        <div className={styles.historyDetail}>
-                          <p>Ended {time(call.ended_at)} PKT</p>
-                          {!!call.turns?.length ? (
-                            call.turns
-                              .filter((turn) =>
-                                ["assistant", "user"].includes(turn.role),
-                              )
-                              .map((turn, i) => (
-                                <p key={i}>
-                                  <strong>
-                                    {turn.role === "assistant"
-                                      ? call.name
-                                      : "Customer"}
-                                  </strong>{" "}
-                                  {turn.content}
-                                </p>
-                              ))
-                          ) : (
-                            <p className={styles.transcript}>
-                              {call.transcript || "Transcript unavailable"}
-                            </p>
-                          )}
-                          {call.recording && (
-                            <div className={styles.actions}>
-                              <audio
-                                controls
-                                preload="none"
-                                src={recording + "&inline=1"}
-                              />
-                              <a href={recording} download>
-                                Download recording
-                              </a>
-                            </div>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>}
-      {error && <p role="alert">{error}</p>}
-      <div className={styles.actions}>
-        <button
-          aria-disabled={previousUnavailable}
-          onClick={() => { if (!previousUnavailable) navigate(page - 1); }}
-        >
-          Previous
-        </button>
-        <span>Page {page}</span>
-        <button aria-disabled={nextUnavailable} onClick={() => { if (!nextUnavailable) navigate(page + 1); }}>
-          Next
-        </button>
-      </div>
-    </>
-  );
+function AudioHistory({refresh}:{refresh:number}) {
+  const [kind,setKind]=useState("all");
+  const load=useCallback(async(params:URLSearchParams,signal:AbortSignal) => {
+    params.set("view","history"); params.set("kind",kind);
+    const result=await get<{calls:Call[];total:number}>(params,{signal});
+    return {total:result.total,calls:result.calls.map(call=>{
+      const recording=`${endpoint}?view=recording&id=${encodeURIComponent(call.id)}&kind=${call.kind}`;
+      const exact=sipOutcome(call.end_reason);
+      return {id:call.id,agentId:call.agent_id,name:call.name,avatar:call.avatar,
+        campaign:call.campaign_id || (call.kind==="test"?"Internal test":null),
+        start:call.started_at,end:call.ended_at,
+        duration:call.ended_at ? Math.max(0,(Date.parse(call.ended_at)-Date.parse(call.started_at))/1000) : null,
+        outcome:exact.filter && exact.filter!=="failed" ? exact : {label:outcomes[call.outcome as keyof typeof outcomes] ?? "Outcome not recorded",tone:call.outcome},
+        recording:call.recording ? {src:recording+"&inline=1",download:recording} : undefined,
+        turns:Array.isArray(call.turns) ? call.turns.filter(turn=>["assistant","user"].includes(turn.role))
+          .map(turn=>({role:turn.role,text:turn.content,at:turn.at ?? turn.createdAt})) : undefined,
+        transcript:call.transcript};
+    })};
+  },[kind]);
+  return <ReadyHistory key={kind} integration="AudioSocket" filters={audioFilters} refresh={refresh} load={load}
+    resetExtra={()=>setKind("all")} extraFilters={<label>Call type<select value={kind} onChange={event=>setKind(event.target.value)}>
+      <option value="all">All calls and tests</option><option value="campaign">Campaign</option><option value="test">Internal tests</option>
+    </select></label>} />;
 }
 
-export function GroqConsole({ canManageKeys }: { canManageKeys: boolean }) {
-  const [modal, setModal] = useState<"speed" | "usage" | null>(null);
+export function AudioAgentSettings({ canManageKeys }: { canManageKeys: boolean }) {
+  const [action,setAction] = useState<"speed" | "keys" | null>(null);
+  return <section className={styles.panel} aria-label="AudioSocket voice settings">
+    <h2>AudioSocket voice settings</h2>
+    <div className={styles.actions}>
+      <button className="admin-outline" type="button" onClick={()=>setAction("speed")}>Lauren speaking speed</button>
+      {canManageKeys && <button className="admin-outline" type="button" onClick={()=>setAction("keys")}><FiKey /> Assign API keys</button>}
+    </div>
+    {action === "speed" && <ConsoleModal title="Lauren speaking speed" compact close={()=>setAction(null)}><LaurenSpeed agents={[]} /></ConsoleModal>}
+    {action === "keys" && <CredentialPanel agentId="" close={()=>setAction(null)} />}
+  </section>;
+}
+
+export function GroqConsole({ canManageKeys, query = "" }: { canManageKeys: boolean; query?: string }) {
+  const [modal, setModal] = useState<"usage" | null>(null);
   const [usage, setUsage] = useState<GroqUsage|null>(null);
   const [usageError, setUsageError] = useState("");
   const [groups, setGroups] = useState<ConnectionGroup[]>([]);
   const profiles = groups.flatMap(group => group.profiles);
-  const [selected, setSelected] = useState("");
-  const [credential, setCredential] = useState<string|null>(null);
-  const carousels = useRef(new Map<string, HTMLDivElement>());
+  const now = useCallClock(profiles.some(profile => !!profile.call));
+  const [selected, setSelected] = useState<{id:string;name:string;avatar:string} | null>(null);
   const [error, setError] = useState("");
   const [updated, setUpdated] = useState("");
-  const [agentFilter, setAgentFilter] = useState("");
-  function scrollAgents(carouselId: string, direction: -1 | 1) {
-    const track = carousels.current.get(carouselId);
-    if (!track) return;
-    track.scrollBy({ left: direction * track.clientWidth, behavior: "smooth" });
-  }
   useEffect(() => {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -678,7 +528,7 @@ export function GroqConsole({ canManageKeys }: { canManageKeys: boolean }) {
           setUpdated(new Date().toISOString());
         }
       } catch {
-        if (!abort.signal.aborted) setError("Status check unavailable");
+        if (!abort.signal.aborted) setError("Status check failed");
       } finally {
         if (!abort.signal.aborted) timer = setTimeout(refresh, 2400);
       }
@@ -698,7 +548,7 @@ export function GroqConsole({ canManageKeys }: { canManageKeys: boolean }) {
           signal: AbortSignal.any([abort.signal,AbortSignal.timeout(9000)]),
         });
         if (!abort.signal.aborted) { setUsage({...data, checkedAt:Date.now()}); setUsageError(""); }
-      } catch { if (!abort.signal.aborted) setUsageError("Groq usage could not be refreshed."); }
+      } catch { if (!abort.signal.aborted) setUsageError("model usage could not be refreshed."); }
       finally { if (!abort.signal.aborted) timer = setTimeout(refresh,12000); }
     };
     void refresh();
@@ -706,15 +556,11 @@ export function GroqConsole({ canManageKeys }: { canManageKeys: boolean }) {
   },[]);
   return (
     <>
-      <UsageCards usage={usage} error={usageError} />
+      <AudioOverview profiles={profiles} usage={usageError ? null : usage} statusKnown={!!updated && !error} />
       <div className={styles.actions}>
-        <button type="button" onClick={() => setModal("speed")}>Lauren speaking speed</button>
-        {canManageKeys && <button type="button" onClick={() => setModal("usage")}>Usage by Groq key</button>}
+        {canManageKeys && <button type="button" className="admin-outline" onClick={() => setModal("usage")}>Usage by API key</button>}
       </div>
-      {modal === "speed" && <ConsoleModal title="Lauren speaking speed" compact close={() => setModal(null)}>
-        <LaurenSpeed agents={profiles.filter(profile => profile.voice.toLowerCase() === "lauren")} />
-      </ConsoleModal>}
-      {modal === "usage" && canManageKeys && <ConsoleModal title="Usage by Groq key" close={() => setModal(null)}>
+      {modal === "usage" && canManageKeys && <ConsoleModal title="Usage by API key" close={() => setModal(null)}>
         <KeyUsageTable usage={usage} error={usageError} />
       </ConsoleModal>}
       {error && (
@@ -722,17 +568,16 @@ export function GroqConsole({ canManageKeys }: { canManageKeys: boolean }) {
           {error} · last successful check {time(updated)}
         </p>
       )}
-      <section aria-label="Groq agent cards">
+      <section aria-label="Ready agent cards">
       <div className={styles.carouselHeader}>
         <h2>Agents</h2>
-        {canManageKeys&&<button onClick={()=>setCredential("")}><FiKey/> Assign Groq keys</button>}
       </div>
       {!updated && !error && <AdminSkeleton rows={3} label="Loading agent connections" compact />}
       {groups.map(group => (
         <details key={group.id} className={styles.connectionAccordion}>
-          <summary>{group.name}<FiChevronRight aria-hidden="true" /></summary>
+          <summary>{group.name} <span>{group.profiles.length} agents</span><FiChevronRight aria-hidden="true" /></summary>
           <div className={styles.campaignList}>
-            {Array.from(groupByCampaign(group.profiles), ([campaignId, agents]) => {
+            {Array.from(groupByCampaign(group.profiles.filter(profile => !query.trim() || [profile.name,profile.id,profile.remote,profile.extension,profile.campaignName].some(value => value?.toLowerCase().includes(query.trim().toLowerCase())))), ([campaignId, agents]) => {
               const carouselId = JSON.stringify([group.id, campaignId]);
               const campaignName = agents[0].campaignName;
               const label = campaignName && campaignName !== campaignId
@@ -740,71 +585,38 @@ export function GroqConsole({ canManageKeys }: { canManageKeys: boolean }) {
                 : campaignId ? `Campaign ${campaignId}` : "No campaign assigned";
               return (
                 <details key={carouselId} className={styles.campaignAccordion}>
-                  <summary>{label}<FiChevronRight aria-hidden="true" /></summary>
-                  <div className={styles.carouselHeader}>
-                    <div className={styles.actions} aria-label={`${label} carousel controls`}>
-                      <button aria-label={`Previous agents for ${label}`} onClick={() => scrollAgents(carouselId, -1)}><FiChevronLeft/></button>
-                      <button aria-label={`Next agents for ${label}`} onClick={() => scrollAgents(carouselId, 1)}><FiChevronRight/></button>
-                    </div>
-                  </div>
-                  <div ref={track => {
-                    if (track) carousels.current.set(carouselId, track);
-                    else carousels.current.delete(carouselId);
-                  }} className={styles.carousel}>
-                    {agents.map(profile => {
-                      const agentUsage=usage?.agents.find(item=>item.id===profile.id);
+                  <summary>{label} <span>{agents.length} agents</span><FiChevronRight aria-hidden="true" /></summary>
+                  <ReadyCarousel label={`${label} agents`}>
+                    {agents.map(profile => ({profile, state: error ? "OFFLINE" : profile.call ? "BUSY" : profile.website}))
+                      .sort((a,b) => agentStatusPriority(a.state) - agentStatusPriority(b.state))
+                      .map(({profile,state}) => {
                       return (
-                      <article className={styles.card} key={profile.id}>
-                        <div className={styles.identity}>
-                          <img src={profile.avatar} alt="" />
+                      <article className={`admin-card ${styles.card} ${styles.liveCard}`} data-live-state={state.toUpperCase()} key={profile.id}>
+                        <div className={styles.cardHeader}><div className={styles.identity}>
+                          <Image unoptimized src={profile.avatar} alt="" width={52} height={52} />
                           <div>
                             <h2>{profile.name}</h2>
                             <p>
-                              {profile.voice} · {profile.remote && profile.extension ? `${profile.remote} / ${profile.extension}` : "Route pending"}
+                              AudioSocket{profile.provider === "groq" ? " Groq" : profile.provider === "ollama" ? " Ollama" : ""} · AI agent · {profile.remote && profile.extension ? `${profile.remote} / ${profile.extension}` : "Route pending"}
                             </p>
                           </div>
                         </div>
-                        <dl className={styles.status}>
-                          <div>
-                            <dt>Website</dt>
-                            <dd>{error ? "Unknown" : profile.website}</dd>
-                          </div>
-                          <div>
-                            <dt>Native VICIdial</dt>
-                            <dd>
-                              {error ? "Unknown" : profile.native}
-                              <small>Last checked {time(profile.nativeAt)}</small>
-                            </dd>
-                          </div>
-                          <div>
-                            <dt>Audio link</dt>
-                            <dd>
-                              {error ? "Unknown" : profile.audio}
-                              <small>Last checked {time(profile.audioAt)}</small>
-                            </dd>
-                          </div>
-                        </dl>
-                        <div className={styles.cardUsage}>
-                          <strong>{formatCount(agentUsage?.key_tokens)} tokens</strong>
-                          {agentUsage && <small>{agentUsage.assigned_keys} API keys · {agentUsage.excel_keys} Excel keys</small>}
-                          <small>{agentUsage?.label || "No assigned key"} · {formatCount(agentUsage?.all_tokens)} across keys</small>
+                          <AgentStatus state={state} />
                         </div>
+                        <dl className={styles.status}>
+                          <div><dt>Agent ID</dt><dd title={profile.id}>{profile.remote || profile.id}</dd></div>
+                          <div><dt>Campaign</dt><dd>{profile.campaignName || profile.campaignId || "Unassigned"}</dd></div>
+                          {profile.call?.startedAt && <div><dt>Duration</dt><dd>{callDuration(profile.call.startedAt,now)}</dd></div>}
+                          {profile.call?.recording && <div><dt>Recording</dt><dd className={styles.recording}>● REC</dd></div>}
+                          <div><dt>Script</dt><dd>{profile.campaignId ? "Campaign script" : "Unassigned"}</dd></div>
+                        </dl>
                         <div className={styles.actions}>
-                          {profile.call && (
-                            <button
-                              className={styles.primary}
-                              onClick={() => setSelected(profile.call!.id)}
-                            >
-                              <FiPhone /> Open call
-                            </button>
-                          )}
-                          {canManageKeys && (
-                            <button onClick={() => setCredential(profile.id)}><FiKey/> Groq key</button>
-                          )}
+                          <button className={profile.call ? "admin-primary" : "admin-outline"} type="button" disabled={!profile.call}
+                            onClick={()=>{ if(profile.call) setSelected({id:profile.call.id,name:profile.name,avatar:profile.avatar}); }}><FiPhone /> View Live Call</button>
                         </div>
                       </article>
                     );})}
-                  </div>
+                  </ReadyCarousel>
                 </details>
               );
             })}
@@ -812,47 +624,12 @@ export function GroqConsole({ canManageKeys }: { canManageKeys: boolean }) {
         </details>
       ))}
       </section>
-      {selected && (
-        <section className={styles.panel} aria-label="Live conversation">
-          <div className={styles.sectionHeader}>
-            <h2>Live conversation</h2>
-            <button onClick={() => setSelected("")}>Close call</button>
-          </div>
-          <LiveConversationMonitor
-            key={selected}
-            portal="admin"
-            focusCallId={selected}
-          />
-        </section>
-      )}
-      {credential !== null && (
-        <CredentialPanel
-          key={credential}
-          agentId={credential}
-          close={() => setCredential(null)}
-        />
-      )}
-      <section className={`${styles.panel} ${styles.historyPanel}`} aria-label="Call history">
-        <div className={styles.sectionHeader}>
-          <h2>Call history</h2>
-          <label className={styles.historyAgent}>
-            <span>Agent</span>
-            <select
-              value={agentFilter}
-              onChange={(event) => setAgentFilter(event.target.value)}
-            >
-              <option value="">All agents</option>
-              {profiles.map((profile) => (
-                <option value={profile.id} key={profile.id}>
-                  {profile.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <History key={agentFilter} agent={agentFilter} />
-      </section>
+      {selected && <ConsoleModal call title="Live Call" close={()=>setSelected(null)}
+        summary={<CallIdentity name={selected.name} avatar={selected.avatar} integration="AudioSocket" />}>
+        <LiveConversationMonitor key={selected.id} portal="admin" focusCallId={selected.id} confirmHangup />
+      </ConsoleModal>}
       <CallAnalytics />
+      <AudioHistory refresh={usage?.counts.total_calls ?? 0} />
     </>
   );
 }

@@ -1,3 +1,4 @@
+import { nonEmptyScriptText } from "@/lib/script-length";
 import { cloneVoicePreview } from "@/lib/clone-voice-preview";
 import { isSameRequestOrigin } from "@/lib/request-origin";
 import { handleTestSession } from "@/lib/agent-test-speculative";
@@ -35,7 +36,7 @@ export async function POST(request: Request) {
       const raw = await request.text(); if (raw.length > 70000) return json({ error: "Request too large" }, 413);
       const body = JSON.parse(raw);
       if (action === "extract") {
-        if (typeof body.script !== "string" || body.script.length > 16000) return json({ error: "Invalid agent script" }, 400);
+        if (!nonEmptyScriptText.safeParse(body.script).success) return json({ error: "Invalid agent script" }, 400);
         return json({ script: body.script, details: await extractAgentScript(owner, body.script, request.signal) });
       }
     if (typeof body.voice === "string") { const preview = await cloneVoicePreview(owner, body.voice); if (preview) return preview; }

@@ -1,0 +1,13 @@
+# Qaiser campaign 204 human-answer test
+
+The test route checks VICIdial's native outbound caller code and requires matching campaign, list and lead variables before accepting two digits from the consenting participant. A timeout or wrong digits ends the call. Other calls use 8370. The confirmed call goes through VICIdial's normal outbound agent allocation so the existing 99360 carrier route and SIP destination 9030 can still resolve the assigned Remote Agent.
+
+## Install and verify on the Qaiser dialer
+
+1. Keep Auto Dial Level at 0. Back up campaign 204's settings and the Qaiser dialplan. Have the dialer administrator compare `dialplan show 8370@default` with `dialplan show 8368@default` and verify 8368 runs the same post-classification outbound allocation and tracking for this campaign. Verify `dialplan show 8387@default` is unused. Check the existing `agi-set_variables.agi` against the answered outbound channel and verify it populates `campaign_id`, `list_id`, and `lead_id` without changing the native caller code. These checks require the running dialer. If they fail, use the verified local equivalents before installing.
+2. Add [the candidate entry](vicidial-204-answer-confirmation.conf) to the supported Qaiser dialplan configuration for the context containing 8370. Reload only the Qaiser dialplan and verify `dialplan show 8387@default`. Have the administrator verify end-to-end DTMF delivery on the customer trunk from the carrier's media or existing diagnostics before the test.
+3. Keep DNC enabled, alternate numbers disabled, and recycling disabled. Set campaign 204's Routing Extension to 8387 only for the test window. Retain the lead-only filter matching lead 1056687, list 20402 and called count 3. Verify AA is the only dial status and set the call-count limit to 4. At level 0, verify the single eligible hopper entry and a ready VICIdial Remote Agent. The gateway permit must match this lead and list.
+4. Once the participant authorizes the attempt, arm a one-call permit, run the dispatch watchdog, and have the participant enter 57 on the handset after answering. Verify the dial level returns to 0 as soon as the entry dispatches. Confirm native identity and reservation ownership before accepting the call.
+5. Restore campaign routing to 8370 at level 0 after the attempt, close the permit, and remove 8387 after verifying no active test legs. Preserve the final lead disposition, count, and call logs.
+
+For the detector fault, request the running 8370 handler and detector version, effective settings, linked carrier/dialer RTP diagnostics, and the provider's per-call decision trace for unique IDs `1796664910.6807` and `1796665691.6815`. Review the audio path and the detector's actual input before tuning production AMD.

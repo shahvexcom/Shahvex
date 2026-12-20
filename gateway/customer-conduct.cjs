@@ -18,6 +18,11 @@ function isDirectedAbuse(customer) {
   const vocative = new RegExp(",\\s*(?:you )?(?:fucking )?" + slur + "[.!? ]*$", "i");
   return directed.test(text) || standalone.test(text) || vocative.test(text);
 }
+function isQaiserAbuse(customer) {
+  const text = normalize(customer);
+  return isDirectedAbuse(text) || isHarassment(text) ||
+    /\b(?:penis(?:es)?|hairy(?:\s+|-)bush|bras?|fuck(?:s|ed|ing)?|shit(?:ty)?|bitch(?:es)?|assholes?|motherfuckers?|dickheads?|douchebags?|bastards?|whore(?:s)?|slut(?:s)?|cunts?|jackass(?:es)?|dumbass(?:es)?|idiots?|morons?)\b/i.test(text);
+}
 function isHarassment(customer) {
   const text = normalize(customer);
   if (/\b(?:he|she|they|someone|customer|caller)\s+(?:said|says|called|asked|told)\b|\b(?:reporting|harassed me|abused me)\b/i.test(text)) return false;
@@ -44,6 +49,20 @@ function confirmsHangup(text) {
 function declinesHangup(text) {
   return /^(?:no|nope|nah)(?:[, ]+(?:thanks|thank you))?[.!? ]*$|\b(?:don't|do not) (?:hang[ -]?up|end the call)\b/i.test(normalize(text));
 }
+/** @returns {{kind:"decline"}|{kind:"end"}|{kind:"offer",text:string}|null} */
+function qaiserHangupDecision(customer, awaiting, script) {
+  const text = normalize(customer);
+  if (declinesHangup(text)) return awaiting ? {kind:"decline"} : null;
+  const repeated = explicitlyEndsCall(text) ||
+    /\b(?:take me off (?:your|the) list|do not contact me|don't contact me|stop contacting me|opt me out)\b/i.test(text);
+  const yes = /^(?:yes|yeah|yep|yup|sure|absolutely|haan|han|ji haan)(?:[,. ]+(?:please|go ahead))?[.! ]*$/i.test(text);
+  if (awaiting && (repeated || yes || /^(?:please )?(?:go ahead|do it|kar do|karo)[.! ]*$/i.test(text))) return {kind:"end"};
+  if (!repeated) return null;
+  const confirmation = String(script || "").match(/(?:^|[“"\n])([^“”"\r\n]{1,180}\?)(?=[”"\n]|$)/gm)
+    ?.map(line => line.replace(/^[“"\n]/, "").trim())
+    .find(line => /^(?:(?:just to confirm|to confirm)[, ]+)?(?:would you like me to|do you want me to|should i) (?:end|disconnect|hang up)\b/i.test(line));
+  return {kind:"offer",text:confirmation || "Just to confirm, would you like me to end the call now?"};
+}
 /**
  * @param {string} customer
  * @param {boolean} warned
@@ -66,5 +85,5 @@ function conductDecision(customer, warned = false, endOfferMade, awaitingEndDeci
     ? { kind: 'end', reason: 'harassment', text: "The comments have continued, so I'm ending the call now. Goodbye." }
     : { kind: 'warn', text: "I'm here to help with your enquiry. Please keep the conversation respectful." };
 }
-module.exports = { isDirectedAbuse, isHarassment, explicitlyEndsCall, conductDecision, declinesHangup };
+module.exports = { isDirectedAbuse, isQaiserAbuse, qaiserHangupDecision, isHarassment, explicitlyEndsCall, confirmsHangup, conductDecision, declinesHangup };
 
