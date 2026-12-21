@@ -30,7 +30,7 @@ function classify(body,scope,m,campaign) {
   return r.lead_id===m.leadId&&r.callerid===m.nativeCallId?'matched':'incomplete';
 }
 
-async function correlate({scope,metadata,campaign,read,valid,log,wait=sleep,budget=2200,preAnswer=false,reads=6,readTimeout=budget}){
+async function correlate({scope,metadata,campaign,read,valid,log,wait=sleep,budget=2200,preAnswer=false,reads=6,readTimeout=budget,inspect=classify}){
   const start=performance.now(),elapsed=()=>Math.round(performance.now()-start);
   for(let i=0;i<reads;i++){
     if(!valid()){log('permit_invalid',elapsed());return}
@@ -45,7 +45,7 @@ async function correlate({scope,metadata,campaign,read,valid,log,wait=sleep,budg
       continue;
     }
     if(signal.aborted||elapsed()>=budget)break;
-    const result=classify(body,scope,metadata,campaign);
+    const result=inspect(body,scope,metadata,campaign);
     log(result,elapsed());
     if(result==='matched'||(preAnswer&&result==='queue_matched'))return valid()?metadata.remote:undefined;
     if(!['READY','QUEUE','queue_matched','incomplete'].includes(result))return;

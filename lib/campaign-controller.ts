@@ -21,9 +21,9 @@ const campaignScript=nonEmptyScriptText;
 const preparedScript=z.object({owner:z.string(),hash:z.string(),expires:z.number(),settings:campaignSettings}).strict();
 const scriptError=`Enter a campaign script between 1 and ${CAMPAIGN_SCRIPT_MAX_LENGTH.toLocaleString('en-US')} characters.`;
 const scriptHash=(script:string)=>createHash('sha256').update(script).digest('hex');
-const definition=z.object({action:z.literal('save-campaign'),id:uuid.optional(),name:z.string().trim().min(1).max(100),categoryId:uuid.nullable().default(null),connectionId:uuid,externalId:z.string().regex(/^[\w-]{2,80}$/),enabled:z.boolean(),script:campaignScript,extractionToken:z.string().max(350_000).optional(),transferInGroup:z.string().regex(/^[\w-]{0,80}$/).default(''),settings:campaignSettings.optional(),callControls:campaignCallControls.optional(),agentIds:z.array(z.string().min(1).max(100)).max(1000).optional()});
+const definition=z.object({action:z.literal('save-campaign'),id:uuid.optional(),name:z.string().trim().min(1).max(100),categoryId:uuid.nullable().default(null),connectionId:uuid,externalId:z.string().regex(/^[\w-]{2,80}$/),enabled:z.boolean(),script:campaignScript,extractionToken:z.string().max(350_000).optional(),transferInGroup:z.string().trim().regex(/^[\w-]{0,80}$/).default(''),transferGroups:z.array(z.string().trim().regex(/^[\w-]{2,80}$/)).max(20).optional(),settings:campaignSettings.optional(),callControls:campaignCallControls.optional(),agentIds:z.array(z.string().min(1).max(100)).max(1000).optional()});
 const assignments=z.object({action:z.enum(['assign','unassign']),campaignId:uuid,agentIds:z.array(z.string().min(1).max(100)).min(1).max(1000),expectedAssignments:z.record(z.string(),uuid.nullable()).optional()});
-const control=z.object({action:z.enum(['validate','start','pause','stop']),campaignId:uuid});
+const control=z.object({action:z.enum(['validate','start','pause','stop','start-intake','pause-intake','stop-intake']),campaignId:uuid});
 const sync=z.object({action:z.enum(['sync-campaigns','disconnect']),connectionId:uuid});
 
 export async function getCampaigns(_request:Request,portal:Portal){
@@ -34,7 +34,7 @@ export async function getCampaigns(_request:Request,portal:Portal){
  const excludeSip=(id:string)=>dynamic?`AND NOT EXISTS (SELECT 1 FROM sip_verified_campaign_routes sr WHERE sr.agent_id=${id})`:'';
  const [categories,campaigns,agents,connections]=await Promise.all([
   pool.query('SELECT id,name,description FROM campaign_categories WHERE owner_id=$1 ORDER BY name',[owner]),
-  pool.query(`SELECT d.*,CASE WHEN c.deleted_at IS NULL THEN c.name ELSE c.name||' (deleted)' END connection_name,k.name category_name,
+  pool.query(`SELECT d.*,EXISTS(SELECT 1 FROM sip_connection_settings cfg WHERE cfg.connection_id=d.connection_id) sip_managed,CASE WHEN c.deleted_at IS NULL THEN c.name ELSE c.name||' (deleted)' END connection_name,k.name category_name,
    (SELECT COUNT(*)::int FROM campaign_agent_assignments x JOIN agents member ON member.id=x.agent_id AND member.deleted_at IS NULL WHERE x.campaign_id=d.id) total_agents,
    (SELECT COUNT(*)::int FROM campaign_agent_assignments x JOIN agents member ON member.id=x.agent_id AND member.deleted_at IS NULL
     JOIN voip_agent_assignments va ON va.agent_id=member.id AND va.connection_id=d.connection_id AND va.campaign_id=d.external_campaign_id
@@ -163,6 +163,22 @@ export async function postCampaigns(request:Request,portal:Portal){
   const sipScoped=previous&&(previous.id===sipPilot.campaignDefinitionId||previous.id===officeInventory.campaignDefinitionId||await campaignHasSipRoutes(previous.id));
   if(sipScoped&&(previous.connection_id!==v.connectionId||previous.external_campaign_id!==v.externalId))
    return reply({error:"The connection and campaign ID are fixed by the existing SIP route."},409);
+  const inputs=v.transferGroups??(v.transferInGroup?[v.transferInGroup]:[]);
+  let transferGroups:string[]=[];
+  if(inputs.length){
+   try{
+    const {officeRequest}=await import('../qaiser-gateway/office/native-office.cjs');
+    const {resolvePriority}=await import('../qaiser-gateway/office/transfer-priority.cjs');
+    const {settingsFor}=await import('../qaiser-gateway/sip-config.cjs');
+    const scope=await settingsFor(pool,v.connectionId,owner);
+    const result=await resolvePriority(await officeRequest(pool,scope),inputs);
+    if(!result.groups)return reply(result,result.destinations?409:422);
+    transferGroups=result.groups;
+   }catch{
+    return reply({error:'Could not verify the human transfer in-group on this VICIdial connection. Check access and retry. No changes were saved.'},503);
+   }
+  }
+  v.transferInGroup=transferGroups[0]??'';
   const extractionHash=scriptHash(v.script);
   let extracted;
   if(v.extractionToken){
@@ -181,7 +197,7 @@ export async function postCampaigns(request:Request,portal:Portal){
    console.error('Campaign script extraction failed',{name:error instanceof Error?error.name:'Unknown'});
    return reply({error:'The AI service could not extract the campaign script. Your draft is still in the editor. Try saving again when the AI service is ready.'},503);
   }
-  const settings={...extracted,callControls:v.callControls??previous?.settings?.callControls,leadFieldMap:previous?.settings?.leadFieldMap||{},commentLimit:previous?.settings?.commentLimit||255};
+  const settings={...extracted,transferGroups:transferGroups.length>1?transferGroups:undefined,callControls:v.callControls??previous?.settings?.callControls,leadFieldMap:previous?.settings?.leadFieldMap||{},commentLimit:previous?.settings?.commentLimit||255};
   if(v.id){
    const members=await pool.query(`SELECT q.agent_id FROM campaign_agent_assignments x
     JOIN vicidial_pool_agents q ON q.agent_id=x.agent_id WHERE x.campaign_id=$1 AND x.owner_id=$2`,[v.id,owner]);
@@ -236,13 +252,42 @@ export async function postCampaigns(request:Request,portal:Portal){
  const connectionAction=sync.safeParse(value);
  if(connectionAction.success){const v=connectionAction.data,c=(await pool.query('SELECT * FROM voip_connections WHERE id=$1 AND owner_id=$2',[v.connectionId,owner])).rows[0];if(!c)return reply({error:'Connection not found'},404);
   if(v.action==='disconnect'){const members=await pool.query('SELECT q.agent_id FROM vicidial_pool_agents q JOIN vicidial_pools p ON p.id=q.pool_id WHERE p.connection_id=$1',[c.id]);for(const a of members.rows)await (await import('./vicidial-live')).stopVicidialAgent(a.agent_id);await pool.query("UPDATE voip_connections SET enabled=FALSE,status='DISCONNECTED',media_verified_at=NULL WHERE id=$1 AND owner_id=$2",[c.id,owner]);return reply({saved:true,message:'Remote intake disabled and integration disconnected. Active calls are preserved.'});}
+  if(c.deleted_at||!c.enabled||c.status!=="CONNECTED")return reply({error:"Connection unavailable"},409);
   const rows=parseVicidialTable(await vicidialRequest(c.server_url,c.username,decryptCredential(c.secret_ciphertext),{function:'campaigns_list',stage:'pipe',header:'YES'}));
   if(rows.some(r=>!r.campaign_id))return reply({error:'Unsupported campaigns_list response; engineer verification required'},409);
   for(const r of rows)await pool.query(`INSERT INTO campaign_definitions(id,owner_id,name,connection_id,external_campaign_id,native_active,validated_at,last_sync_at) VALUES($1,$2,$3,$4,$5,$6,NOW(),NOW()) ON CONFLICT(connection_id,external_campaign_id) DO UPDATE SET native_active=EXCLUDED.native_active,validated_at=NOW(),last_sync_at=NOW(),last_error=''`,[randomUUID(),owner,r.campaign_name||r.campaign_id,c.id,r.campaign_id,r.active==='Y']);
   await pool.query("UPDATE voip_connections SET last_sync_at=NOW(),last_sync_error='' WHERE id=$1",[c.id]);return reply({saved:true,message:`${rows.length} real VICIdial campaign(s) synchronized.`});
  }
  const command=control.safeParse(value);
- if(command.success){const v=command.data,d=(await pool.query('SELECT d.*,c.server_url,c.username,c.secret_ciphertext,c.enabled connection_enabled,c.deleted_at connection_deleted_at,c.status connection_status,c.live_config,c.media_verified_at,c.bridge_secret_ciphertext FROM campaign_definitions d JOIN voip_connections c ON c.id=d.connection_id WHERE d.id=$1 AND d.owner_id=$2 AND d.deleted_at IS NULL',[v.campaignId,owner])).rows[0];if(!d)return reply({error:'Campaign not found'},404);
+ if(command.success){const v=command.data,d=(await pool.query('SELECT d.*,d.xmin::text version,c.server_url,c.username,c.secret_ciphertext,c.enabled connection_enabled,c.deleted_at connection_deleted_at,c.status connection_status,c.live_config,c.media_verified_at,c.bridge_secret_ciphertext FROM campaign_definitions d JOIN voip_connections c ON c.id=d.connection_id WHERE d.id=$1 AND d.owner_id=$2 AND d.deleted_at IS NULL',[v.campaignId,owner])).rows[0];if(!d)return reply({error:'Campaign not found'},404);
+  const sip=dynamic && (await pool.query('SELECT verified_at FROM sip_connection_settings WHERE connection_id=$1',[d.connection_id])).rows[0];
+  if(v.action.endsWith('-intake')&&!sip)return reply({error:'SIP intake is unavailable for this connection.'},409);
+  if(sip && v.action!=='validate'){
+   if(v.action==='start')return reply({error:'Start Calling is managed in VICIdial. Use Start Intake to allow incoming SIP calls.'},409);
+   if(v.action!=='start-intake'){
+    const state=v.action.startsWith('pause')?'PAUSED':'STOPPED';
+    await pool.query('UPDATE campaign_definitions SET intake_state=$1 WHERE id=$2 AND owner_id=$3 AND deleted_at IS NULL',[state,d.id,owner]);
+    return reply({saved:true,message:'Intake '+state.toLowerCase()+'. Active calls can finish.'});
+   }
+   if(!sip.verified_at)return reply({error:'SIP connectivity has not been verified. Intake remains closed.'},409);
+   if(!d.enabled||!d.connection_enabled||d.connection_deleted_at||d.connection_status!=='CONNECTED')
+    return reply({error:'Enable the campaign and connect VICIdial first.'},409);
+   const {compileApprovedCampaign}=await import('../qaiser-gateway/unified-campaign.cjs');
+   try{compileApprovedCampaign(d.script,d.settings?.scriptSections,true);}
+   catch(error){return reply({error:error instanceof Error?error.message:'Campaign script is not executable.'},409);}
+   const native=parseVicidialTable(await vicidialRequest(d.server_url,d.username,decryptCredential(d.secret_ciphertext),
+    {function:'campaigns_list',campaign_id:d.external_campaign_id,stage:'pipe',header:'YES'}));
+   if(!native.some(r=>r.campaign_id===d.external_campaign_id&&r.active==='Y'))
+    return reply({error:'Native campaign is inactive or unavailable.'},409);
+   const opened=await pool.query(`UPDATE campaign_definitions d SET intake_state='RUNNING',native_active=true,validated_at=now()
+    WHERE d.id=$1 AND d.owner_id=$2 AND d.connection_id=$3 AND d.enabled AND d.deleted_at IS NULL AND d.xmin::text=$4
+    AND EXISTS (SELECT 1 FROM sip_connection_settings cfg JOIN voip_connections c ON c.id=cfg.connection_id
+      WHERE cfg.connection_id=d.connection_id AND cfg.verified_at IS NOT NULL AND c.enabled AND c.status='CONNECTED' AND c.deleted_at IS NULL AND c.owner_id=d.owner_id)
+    AND EXISTS (SELECT 1 FROM sip_verified_campaign_routes r JOIN campaign_agent_assignments ca ON ca.agent_id=r.agent_id AND ca.campaign_id=r.campaign_id
+      WHERE r.connection_id=d.connection_id AND r.campaign_id=d.id AND r.revoked_at IS NULL AND ca.owner_id=d.owner_id AND ca.enabled)`,[d.id,owner,d.connection_id,d.version]);
+   if(!opened.rowCount)return reply({error:'Refresh campaign status and verify that an enabled agent has a valid SIP route.'},409);
+   return reply({saved:true,message:'Intake open. Only eligible native agents can receive calls. Dialing unchanged.'});
+  }
   const qaiserSip=d.id===sipPilot.campaignDefinitionId&&d.connection_id===sipPilot.connectionId;
   if(qaiserSip&&!dynamic&&v.action==='start'){
    if(process.env.SHAHVEX_SIP_UNIFIED_CAMPAIGNS!=='1')

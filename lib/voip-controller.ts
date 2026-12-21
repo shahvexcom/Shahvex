@@ -158,6 +158,7 @@ export async function postVoip(request: Request, portal: Portal) {
     if (!isSameRequestOrigin(request)) return reply({ error: "Same-origin request required" }, 403);
     const raw = await request.text(); if (raw.length > 12000) return reply({ error: "Request too large" }, 413);
     const body = JSON.parse(raw), client = await db();
+    if(portal==='admin'&&(['save-direct-route','test-live'].includes(body.action)||body.liveConfig||body.bridge))return reply({error:"Manage SIP routes in Ready Agents."},409);
     if (body.action === "save-direct-route") return await saveDirectRoute(client, body, portal, owner);
     if(['disable','enable','delete'].includes(body.action)){
       const c=(await client.query('SELECT id FROM voip_connections WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL',[body.id,owner])).rows[0];if(!c)return reply({error:'Connection not found'},404);

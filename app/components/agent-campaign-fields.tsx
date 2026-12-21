@@ -30,10 +30,6 @@ export function AgentCampaignFields({ value, onChange }: { value: Assignment; on
   return <>
     <div className="agent-form-section"><span>Campaign assignment<small>Assign a campaign now, or select a category and campaign ID for a future campaign.</small></span></div>
     {error && <p role="alert" className="agent-form-error">{error}</p>}
-    {data?.dynamicSipAssignments&&<label>Calling integration<CustomSelect value={route?"sip":"audio"} onChange={event=>{
-      if(event.target.value==="sip")updateRoute({connectionId:current?.connection_id??"",campaignId:current?.id??null});
-      else onChange({sip_route_request:null});
-    }}><option value="audio">AudioSocket</option><option value="sip">SIP</option></CustomSelect></label>}
     {data?.dynamicSipAssignments&&route&&<>
       <label>Dialer connection<CustomSelect required value={route.connectionId} onChange={event=>updateRoute({connectionId:event.target.value,campaignId:null})}>
         <option value="">Select a saved dialer</option>{data.connections.map(connection=><option key={connection.id} value={connection.id}>{connection.name}</option>)}

@@ -1,7 +1,7 @@
 {
-  "connection": "20e610c4-2df2-411c-8405-bcf23baebf05",
-  "campaign": "FECPL",
-  "campaignDefinitionId": "ae2c59ce-a52e-44e5-b164-457aa9ab1e45",
+  "connection": "85ba7a7c-af64-4d80-8516-c7c0e507f42e",
+  "campaign": "DIALER",
+  "campaignDefinitionId": "b7b3763a-c0bb-49d0-9082-a8d408abad13",
   "previousCampaign": "DIALER",
   "agents": [
     {"remote":"78601","audio":"3531","reservation":"9040","id":"b740b891-c977-4206-8b1b-f31b0d4370ab","name":"Zulekha mayi"},

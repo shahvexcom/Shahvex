@@ -867,7 +867,8 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
       if(c.frames.length&&(c.silent>=endpointMs||c.frames.reduce((n,b)=>n+b.audio.length,0)>=320000))finishUtterance();
     }
     async function listen(pcm,signal,marginMs=0,confirmation=false){
-      const samples=upsample(pcm);
+      // Confirm against the unscaled waveform, with independent padding.
+      const samples=upsample(confirmation?pcm:(c.mediaPolicy?.recognitionAudio?.(pcm)??pcm));
       const margin=marginMs?Buffer.alloc(marginMs*32):undefined;
       const audio=wav(margin?Buffer.concat([margin,samples,margin]):samples).toString('base64');
       let response;
@@ -897,6 +898,7 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
       }catch{logger('Voice cancellation callback unavailable; retrying caller turn through normal admission');}
     }
     const interruptsWithQuestion = text => isCustomerQuestion(text) || customerRequestsHuman(text) ||
+      (c.mediaPolicy?.officeBots && require('../../qaiser-gateway/office/requested-handoff.cjs').requested(text)) ||
       Boolean(c.introductionPlayback && ['hearing','clarification'].includes(qualificationRepair(text)));
     function probePriority(){
       if(c.handoffAnnouncement||c.endOfferTurn||!agentSpeaking()||c.recognizing||c.turnCarry)return;
@@ -954,7 +956,11 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
       c.speechDecisions=(c.speechDecisions||Promise.resolve()).then(async()=>{
         if(!canDecideSpeech())return;
         const source=[...(c.turnCarry?.frames||[]),...frames];
-        const duringPlayback=Boolean(c.turnCarry?.overlap||overlap);
+        const startedDuringPlayback=Boolean(c.turnCarry?.overlap||overlap);
+        // Processing and queued playback can precede the first audible sample.
+        // Keep the interruption gate whenever playback is active or recent.
+        const duringPlayback=startedDuringPlayback&&!(c.mediaPolicy?.officeBots&&!agentSpeaking()&&
+          source.every(frame=>!frame.voiced||frame.at>c.lastOutputAt+900));
         c.turnCarry=undefined;c.turnHoldUntil=undefined;
         let sourceBytes=source.reduce((n,b)=>n+b.audio.length,0);
         while(sourceBytes>320000)sourceBytes-=source.shift().audio.length;
@@ -1191,6 +1197,7 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
             const epoch=c.epoch;
             const signal=recognitionSignal(1200);
             const accepted=await c.mediaPolicy.corroborate({heard,metrics,pcm,signal,report,directStop,
+              question:c.mediaPolicy.officeBots&&c.playbackReported&&!duringPlayback&&!speaking?c.turnText:'',
               retry:async marginMs=>{
                 const confirmation=await confirm(signal,marginMs,true);
                 if(confirmation.error)report(`confirmation_${confirmation.error}`);
@@ -1323,14 +1330,18 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
         const shortAnswerInterrupt=!briefOverlap&&deferUntilPlayback&&!isGreetingOnly(heard.text);
         if(!decision.accepted&&!acceptsOffer&&!deferUntilPlayback&&!questionInterrupt){
           logSpeech(decision.reason,metrics,false,detail);
-          if(c.mediaPolicy?.clarifySpeech && (!c.clarifiedUnrecognizedSpeech||c.mediaPolicy.officeBots) && !continuing &&
-            !speaking && !duringPlayback && !abuse && !explicitlyEndsCall(heard.text) &&
+          const unclearAudio=c.mediaPolicy?.clarificationAudio
+            ? c.mediaPolicy.clarificationAudio(source,duringPlayback,c.lastOutputAt)
+            : !duringPlayback&&metrics.dbfs>=-24&&metrics.voicedMs>=450?pcm:undefined;
+          if(unclearAudio && c.mediaPolicy?.clarifySpeech && (!c.clarifiedUnrecognizedSpeech||c.mediaPolicy.officeBots) && !continuing &&
+            !speaking && !abuse && !explicitlyEndsCall(heard.text) &&
             !c.endOfferTurn && !c.handoffAnnouncement && !isTransferOffer({role:'assistant',content:c.turnText||''}) &&
             !matchesPlayback(heard.text) && ['low_confidence','empty_transcript'].includes(decision.reason) &&
-            metrics.dbfs>=-24 && metrics.voicedMs>=450){
+            (!c.mediaPolicy.officeBots||(!isVoicemailGreeting(heard.text||'',recentMachineText)&&!c.transferDiscussion))){
             const epoch=c.epoch;
-            const speech=await c.mediaPolicy.clarifySpeech(pcm).catch(()=>false);
+            const speech=await c.mediaPolicy.clarifySpeech(unclearAudio).catch(()=>false);
             if(speech && canDecideSpeech() && c.epoch===epoch && !agentSpeaking() && !c.frames.length && c.recognizing===1){
+              if(c.mediaPolicy.officeBots)logSpeech('office_unclear_voice',metrics,false,{duringPlayback});
               c.clarifiedUnrecognizedSpeech=true;
               credibleSpeech();
               releaseRecognition();

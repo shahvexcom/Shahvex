@@ -1,4 +1,5 @@
 import { sipDiagnosticSilence, sipOpeningStage, sipAudioCacheRevision, sipHybridReply, sipHybridEnabled, sipSafeSpeech, sipMessages, sipQuestionProgress, sipProgressSpeech, isUnifiedSip, isPlainSip, isExpandedQaiserSip, sipOpeningPitch, sipPlainGreeting, hasSipNativeHandoff, isOfficeCerebrasSip, sipMandatoryScript, sipCerebrasKey } from "../qaiser-gateway/campaign-scripts.cjs";
+import * as naturalTurn from "../qaiser-gateway/office/natural-turn.cjs";
 import * as bots from "../qaiser-gateway/office/bots.cjs";
 import { officeContext, isOfficeBots, isOfficeDiagnosticSip } from "../qaiser-gateway/campaign-scripts.cjs";
 import { closingLine as officeClosingLine, terminationDecision as officeTerminationDecision, transferDecision as officeTransferDecision } from "../qaiser-gateway/office/conversation.cjs";
@@ -611,20 +612,46 @@ export async function handleTestSession(
                     await send({type:"user",text});
                   }
                   const interrupted = Boolean(body.interruptedHandoff);
-                  const reply = bots.decide(progress,text,{
+                  const aside=naturalTurn.intent(progress,text);
+                  let branch:number|undefined;
+                  let classified=false;
+                  if(!aside && !bots.handoff.requested(text) && !bots.handoff.abusive(text) && progress.script.sectionDialogue && !interrupted && !body.unclearSpeech && !body.handoffFailed){
+                    const match=bots.branchRequest(progress,text,AbortSignal.any([abort.signal,AbortSignal.timeout(1400)]),owner);
+                    const key=match&&sipCerebrasKey(owner);
+                    if(match&&key)try{
+                      classified=true;
+                      const response=await cerebrasStructuredReply(match,key,recordGroqUsage);
+                      if(response.ok)branch=JSON.parse((await response.json()).message.content).branch;
+                    }catch{if(abort.signal.aborted)return;}
+                  }
+                  const options={
+                    natural:true,branch,
                     available:hasSipNativeHandoff(owner),unclear:body.unclearSpeech===true,
                     silence:!text&&!body.handoffFailed&&[1,2,3].includes(body.silenceStep)?body.silenceStep:0,
                     offerPlayed:history.at(-1)?.role==="assistant" &&
                       history.at(-1)?.content.endsWith(progress.script.consent||progress.prompts.consent)===true,
                     failed:body.handoffFailed===true,interrupted,deadline:body.silenceStep===4
-                  });
-                  if (reply.action==="faq") {
+                  };
+                  let reply=bots.decide(progress,text,options);
+                  let expression: {filler?:string,before?:string}|undefined;
+                  if(reply.action==="aside"&&aside){
+                    const turn=naturalTurn.request(progress,text,aside,AbortSignal.any([abort.signal,AbortSignal.timeout(1250)]),owner);
+                    const key=sipCerebrasKey(owner);
+                    let choice;
+                    if(key&&aside!=="identity"&&(turn.choices.length||aside==="social"))try{
+                      const response=await cerebrasStructuredReply(turn.query,key,recordGroqUsage);
+                      if(response.ok)choice=JSON.parse((await response.json()).message.content);
+                    }catch{if(abort.signal.aborted)return;}
+                    const approvedFaq=naturalTurn.answer(progress,aside,turn,choice);
+                    if(approvedFaq)expression=choice;
+                    reply=bots.continueAside(progress,text,options,approvedFaq);
+                  }else if (reply.action==="faq"&&!classified) {
                     // Only allow an exact approved answer. The model cannot authorize an action.
                     reply.speech="";
                     const key=sipCerebrasKey(owner);
                     if (key) try {
                       const response=await cerebrasStructuredReply(
-                        bots.faqRequest(officeScript,text,AbortSignal.any([abort.signal,AbortSignal.timeout(1250)]),owner),
+                        bots.faqRequest(officeScript,text,AbortSignal.any([abort.signal,AbortSignal.timeout(1250)]),owner,progress),
                         key,recordGroqUsage);
                       if(response.ok) {
                         const choice=JSON.parse((await response.json()).message.content);
@@ -633,6 +660,7 @@ export async function handleTestSession(
                     } catch { if(abort.signal.aborted)return; }
                     Object.assign(reply,bots.faqReply(progress,reply.speech));
                   }
+                  if(reply.action==="faq")Object.assign(reply,bots.faqReply(progress,""));
                   const transfer=reply.action==="transfer", closing=reply.action==="hangup";
                   if(reply.reason==="dnc")await send({type:"dnc-request"});
                   if(reply.action==="clarify"){endOffer=true;await send({type:"end-offer"});}
@@ -647,8 +675,9 @@ export async function handleTestSession(
                     consent:progress.consent,scriptQualified:progress.scriptQualified,action:reply.action,reason:reply.reason});
                   try {
                     if(reply.speech){
-                      const greeting=progress.stage==="hello" && !text && /^hello[.!]?$/i.test(reply.speech);
-                      const speech=greeting?"Hello!":reply.speech;
+                      const greeting=progress.stage==="hello" && !text && reply.speech===progress.script.start;
+                      const speech=reply.action==="listen"&&text&&!body.unclearSpeech&&!progress.script.steps[progress.position]?.qualifying
+                        ?naturalTurn.delivery(progress,text,reply.speech,expression):reply.speech;
                       const playback=liveScriptPlayback(engine,speech,transfer,bots.speed,true);
                       await timing(reply.action==="faq"?"hybrid-dynamic":"hybrid-scripted");
                       await streamReply({...playback,cacheRevision:sipAudioCacheRevision(owner,greeting?playback.cacheRevision+":warm-v1":playback.cacheRevision),
@@ -656,7 +685,7 @@ export async function handleTestSession(
                         messages:[],voice:"lauren",signal:abort.signal,send,timing,onText:value=>{answer=value;}});
                     }
                   } finally {
-                    if(closing&&!abort.signal.aborted)await send({type:"end_call",reason:reply.reason==="dnc"?"customer_request":reply.reason,delayMs:0});
+                    if(closing&&!abort.signal.aborted)await send({type:"end_call",immediate:reply.reason==="abusive_language",reason:reply.reason==="dnc"?"customer_request":reply.reason,delayMs:0});
                   }
                   await send({type:"done"});
                   return;

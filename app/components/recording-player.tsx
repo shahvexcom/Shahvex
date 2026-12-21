@@ -38,9 +38,10 @@ export function RecordingPlayer({ src, durationHint, volumeControl = false, down
   const [duration, setDuration] = useState(durationHint), [muted, setMuted] = useState(false), [error, setError] = useState("");
   useEffect(()=>{
     const player=audio.current;
+    setError(""); setPlaying(false); setPosition(0); setDuration(durationHint);
     if(player && player.getAttribute("src")!==src) player.src=src;
     return ()=>{if(player){player.pause();player.removeAttribute("src");player.load();}};
-  },[src]);
+  },[src,durationHint]);
   const [waveform,setWaveform]=useState<{src:string; peaks:number[]}>();
   useEffect(()=>{
     if(!download || typeof OfflineAudioContext==="undefined") return;
@@ -60,7 +61,7 @@ export function RecordingPlayer({ src, durationHint, volumeControl = false, down
   };
   return <div className={download ? "sv-record-player sv-call-player" : "sv-record-player"}>
     <audio ref={audio} src={src} preload="metadata" onLoadedMetadata={updateDuration} onDurationChange={updateDuration}
-      onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
+      onPlay={() => {setError("");setPlaying(true);}} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
       onTimeUpdate={() => setPosition(audio.current?.currentTime || 0)} onError={() => setError("The recording could not be played. You can still download it.")}/>
     <button type="button" className="sv-record-play" aria-label={playing ? "Pause recording" : "Play recording"} onClick={() => void toggle()}>{playing ? <FiPause/> : <FiPlay/>}</button>
     <div className="sv-record-track"><span>Conversation playback <small>{time(position)} / {time(duration)}</small></span>

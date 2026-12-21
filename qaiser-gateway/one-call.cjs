@@ -27,7 +27,7 @@ function oneCall(file,scope,db){
  function admission({metadata,campaign,remote}){
   const p=read();
   if(!p||p.remote!==remote||p.campaign!==campaign||!metadata.nativeCallId||metadata.listId!==p.listId||metadata.leadId!==p.leadId)return;
-  if(scope.origin==='https://nsbpo.srws.cc' && campaign==='BOTS'){
+  if(p.phoneDigest!==undefined){
    const phone=metadata.phoneNumber;
    if(typeof phone!=='string'||!/^\d{10}$/.test(phone)||
       createHash('sha256').update(phone).digest('hex')!==p.phoneDigest)return;

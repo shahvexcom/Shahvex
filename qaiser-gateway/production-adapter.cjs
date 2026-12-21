@@ -143,7 +143,7 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
     if (!uuid.test(id)) throw Error('Invalid voice session');
     call.voiceSession = id;
     call.history = {
-      callId: call.token, connection: connectionId, agentId: call.agent.id,
+      callId: call.token, connection: connectionId, dialerId:call.agent.connectionId, agentId: call.agent.id,
       campaignId: call.agent.campaignId, scriptRevision: call.scriptRevision, metadata: call.metadata,
       startedAt: new Date().toISOString(), transcript: [],
       ...(call.cerebrasKey || call.compiled?.officeCerebras ? {provider:'Cerebras',providerRequests:0} : {groqRequests:0}),
@@ -398,7 +398,10 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
         officeDiagnostic: call.compiled?.officeDiagnostic === true,
         officeBots:call.compiled?.officeBots===true,
         silenceWaits:call.compiled?.officeBots?require('./office/script-plan.cjs').compile(call.compiled.mandatory).waits:undefined,
-        ...(call.compiled?.officeBots && {speechEndpoint:require('./office/listening.cjs').endpoint,
+        ...(call.compiled?.officeBots && {
+          recognitionAudio:require('./office/listening.cjs').recognitionAudio,
+          clarificationAudio:require('./office/listening.cjs').clarificationAudio,
+          speechEndpoint:require('./office/listening.cjs').endpoint,
           directStop:require('./office/listening.cjs').directStop}),
         allowEngagedScriptOverrun: connectionId === "office-sip",
         startHandoffOnAudio,
@@ -564,7 +567,7 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
       });
     },
     async ready() {
-      const enabled = syncNative ? [...assignments.values()] : profiles().filter(agent => agent.enabled);
+      const enabled = syncNative ? [...assignments.values()] : profiles().filter(agent => agent.enabled || (shared && connectionId==="office-sip"));
       if (!enabled.length) return false;
       if ((shared || syncNative || connectionId === 'office-sip') && enabled.some(agent => configureMediaProfile(agent.media).adaptiveSpeech) &&
           !(await scorer)?.create) return false;

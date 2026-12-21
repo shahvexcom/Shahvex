@@ -46,9 +46,9 @@ def main():
             "campaign": variable("SIP_CAMPAIGN"),
             "remote": variable("SIP_REMOTE"),
         }
-        if (data["destination"], data["campaign"], data["leadId"], data["listId"]) != (
-            "9040", "BOTS", "8", "55002",
-        ) or data["remote"] not in ("", "78601"):
+        if not re.fullmatch(r"[0-9]{2,20}", data["destination"]) or data["remote"] or not all(
+            data[k] for k in ("campaign", "nativeCallId", "leadId", "listId", "phoneNumber")
+        ):
             return
     key = Path(__file__).resolve().with_name("office-admission.key").read_bytes()
     path = "release" if release else "admit"

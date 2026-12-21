@@ -3,14 +3,14 @@ const {setTimeout:wait}=require('node:timers/promises');
 const {createProductionAdapter}=require('../qaiser-gateway/production-adapter.cjs');
 const tester=require('../gateway/tester-service.cjs');
 const {packet}=require('../deployment/vicidial-bridge/server.cjs');
-const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://nsbpo.srws.cc',extension:'9040',externalExtension:'99370'};
+const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://shahvex.srws.cc',extension:'9040',externalExtension:'99370'};
 for(const transfer of [true,false])test('Office production media to native command '+(transfer?'during announcement':'after closing'),async()=>{
  const runtime=fs.mkdtempSync(path.join(os.tmpdir(),'office-action-'));
  const token='9040'+crypto.randomUUID().slice(4),agent={id:crypto.randomUUID(),remoteAgent:'78601',campaignId:'BOTS',connectionId:scope.connection,recording:true,session:{script:'Opening: Hello!',first:'ai'}};
  const call={token,agent,metadata:{nativeCallId:'V1234',remote:'78601',leadId:'8',listId:'55002'},compiled:{mandatory:agent.session.script,plain:true,officeBots:true,officeDiagnostic:true,nativeHandoff:true,transferGroup:'Closerinbound'}};
  const sessions=new Map([[token,call]]),original=tester.createTesterService;
  const commands=[];let received=0;
- const nativeHandoff=require('../qaiser-gateway/office/actions.cjs').actions({query:async()=>({rows:[{transfer_in_group:'Closerinbound'}]})},scope,async()=>({api:async f=>{
+ const nativeHandoff=require('../qaiser-gateway/office/actions.cjs').actions({query:async()=>({rows:[{transfer_in_group:'Closerinbound'}]})},scope,async()=>({view:async()=>"ADMINISTRATION: In-Groups<tr><td>Closerinbound</td><td>Team</td><td>1</td><td></td><td>Y</td></tr>",api:async f=>{
  if(f.function==='logged_in_agents')return 'user|campaign_id|session_id|lead_id|callerid|status\n78601|BOTS|99370|8|V1234|INCALL';
  commands.push({stage:f.stage,received});return 'SUCCESS: ra_call_control accepted';
  }})).handoff;

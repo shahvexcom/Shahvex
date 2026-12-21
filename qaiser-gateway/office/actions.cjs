@@ -1,9 +1,9 @@
 'use strict';
 const {classify}=require('../diagnostic-correlation.cjs');
 const {officeRequest}=require('./native-office.cjs');
-const inventory=require('./inventory.json');
-function actions(db,scope,client=()=>officeRequest(db)){
-  if(scope.connection!==inventory.connection||scope.origin!=='https://nsbpo.srws.cc'||scope.extension!=='9040')
+
+function actions(db,scope,client=()=>officeRequest(db,scope)){
+  if(!scope.connection||!scope.origin.startsWith('https://')||!/^\d+$/.test(scope.extension))
     throw Error('Office actions require the verified Office connection');
   function bound(call){
     return call.compiled?.officeBots && call.agent.connectionId===scope.connection &&
@@ -16,7 +16,7 @@ function actions(db,scope,client=()=>officeRequest(db)){
   }
   function transferAuthorized(call,item){
     if(item?.consent===true)return true;
-    return call.agent.campaignId==='BOTS'&&call.compiled.transferGroup==='Closerinbound'&&
+    return Boolean(call.compiled.transferGroup)&&
       item&&item.consent===undefined&&item.scriptQualified===true&&item.stage==='submitting'&&
       Object.keys(item.qualifications||{}).length>0;
   }
@@ -27,12 +27,19 @@ function actions(db,scope,client=()=>officeRequest(db)){
   async function prepare(call,turn){
     const group=call.compiled?.transferGroup;
     if(!authorized(call,turn)||!group||!/^[\w-]{2,20}$/.test(group))return;
-    const {rows}=await db.query("SELECT d.transfer_in_group FROM campaign_definitions d JOIN voip_connections v ON v.id=d.connection_id AND v.owner_id=d.owner_id WHERE d.connection_id=$1 AND d.external_campaign_id=$2 AND d.enabled AND d.deleted_at IS NULL AND v.enabled AND v.deleted_at IS NULL",[scope.connection,call.agent.campaignId]);
-    if(rows.length===1&&rows[0].transfer_in_group===group)return client();
+    const {rows}=await db.query("SELECT d.transfer_in_group,d.settings->'transferGroups' AS priorities FROM campaign_definitions d JOIN voip_connections v ON v.id=d.connection_id AND v.owner_id=d.owner_id WHERE d.connection_id=$1 AND d.external_campaign_id=$2 AND d.enabled AND d.deleted_at IS NULL AND v.enabled AND v.deleted_at IS NULL",[scope.connection,call.agent.campaignId]);
+    if(rows.length===1&&rows[0].transfer_in_group===group){
+      const pinned=call.compiled.transferGroups??[group];
+      if(pinned[0]!==group||JSON.stringify(rows[0].priorities??[group])!==JSON.stringify(pinned))return;
+      const api=await client();
+      const active=await require('./native-roster.cjs').inboundGroups(api);
+      const groups=pinned.filter(id=>active.includes(id));
+      if(groups.length)return {api,groups};
+    }
   }
   async function execute(call,turn,transfer){
     const campaign=call.agent.campaignId,m=call.metadata;
-    const group=transfer?call.compiled.transferGroup:undefined;
+    let group=transfer?call.compiled.transferGroup:undefined;
     const stage=transfer?'INGROUPTRANSFER':'HANGUP';
     const report=(phase,data={})=>{
       const entry={stage,group,phase,at:new Date().toISOString(),...data};
@@ -46,12 +53,18 @@ function actions(db,scope,client=()=>officeRequest(db)){
     };
     let dispatched=false;
     try{
-      if(!bound(call)||call.closing||scope.externalExtension!=='99370'||
-        !/^786(?:0[1-9]|[1-4]\d|5[0-5])$/.test(m.remote)||
-        (campaign==='BOTS'&&transfer&&group!=='Closerinbound'))return fail('invalid_route');
+      if(!bound(call)||call.closing||!/^\d+$/.test(scope.externalExtension)||
+        !/^[A-Za-z0-9_-]{2,20}$/.test(m.remote)||
+        (transfer&&!group))return fail('invalid_route');
       report('checking',{turn});
-      const api=await (transfer?(call.handoffPreparation?.turn===turn?call.handoffPreparation.ready:prepare(call,turn)):client());
-      if(!api)return fail('route_unavailable');
+      const prepared=await (transfer?(call.handoffPreparation?.turn===turn?call.handoffPreparation.ready:prepare(call,turn)):client());
+      if(!prepared)return fail('route_unavailable');
+      const api=transfer?prepared.api:prepared;
+      if(transfer){
+        const route=await require('./transfer-priority.cjs').selectGroup(api,prepared.groups);
+        call.transferDestination=group=route.group;
+        report('selected',route);
+      }
       const body=await api.api({function:'logged_in_agents',campaigns:campaign,stage:'pipe',header:'YES'});
       if(classify(body,scope,m,campaign)!=='matched'||call.closing||transfer&&!authorized(call,turn))return fail('identity_changed');
       report('dispatching',{turn});
@@ -76,7 +89,7 @@ function actions(db,scope,client=()=>officeRequest(db)){
   function start(call,turn,transfer){
     const task=execute(call,turn,transfer);
     call.nativeCompletion=task.then(async result=>{
-      const group=transfer?call.compiled.transferGroup:undefined;
+      const group=transfer?(call.transferDestination??call.compiled.transferGroup):undefined;
       const report=(phase,data={})=>{
         (call.history.nativeActions??=[]).push({phase,group,at:new Date().toISOString(),...data});
         call.saveNative?.();
@@ -119,7 +132,7 @@ function actions(db,scope,client=()=>officeRequest(db)){
   // Queue history can be published after the AI leg has already closed.
   // Poll history only. Never replay a transfer or hold a reservation here.
   handoff.reconcileLater=(history,save)=>{
-    if(history.endReason!=='transfer_unconfirmed'||!history.nativeActions?.some(e=>e.phase==='accepted'))return;
+    if(history.endReason!=='transfer_unconfirmed'||!history.nativeActions?.some(e=>['accepted','ambiguous','response_lost'].includes(e.phase)))return;
     const {reconcile}=require('./native-evidence.cjs');
     const delays=[5000,15000,40000,120000];
     const schedule=()=>{

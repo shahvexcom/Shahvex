@@ -1,4 +1,3 @@
-import officeInventory from "@/qaiser-gateway/office/inventory.json";
 import { isVerifiedSipCampaign, sipPilot } from "@/lib/verified-sip-campaign";
 import { nonEmptyScriptText, scriptText } from "@/lib/script-length";
 import { officeSipKeyFile, qaiserBulkDashboardEnabled, qaiserBulkRuntime, sipHistoryOverview } from "@/lib/sip-history-overview";
@@ -87,19 +86,6 @@ async function runtimeRequest(actor: string, data: {id?:string; action:string; [
   return main;
 }
 
-async function credentialProfiles(actor:string) {
-  const snapshots=await Promise.allSettled([
-    runtimeRequest(actor,{action:"status"}), runtimeRequest(actor,{action:"status"},undefined,"office"),
-  ]);
-  const connections=[sipPilot.connectionId,officeInventory.connection];
-  return (await Promise.all(snapshots.map(async (result,index)=>{
-    if(result.status!=="fulfilled"||!result.value.ok)return [];
-    const snapshot=await result.value.json() as {profiles:{id:string;name:string;remoteAgent?:string}[]};
-    return snapshot.profiles.map(profile=>({id:profile.id,name:profile.name,username:profile.remoteAgent??profile.id,
-      connection:connections[index]}));
-  }))).flat();
-}
-
 async function cerebrasProfiles(actor:string) {
   const {sipRoster}=await import("@/lib/sip-roster");
   const inventory=await sipRoster(await db({ensureSchema:false}),actor);
@@ -164,38 +150,7 @@ export async function PUT(request:Request) {
   if(view==="cerebras-credentials"){
     try{return await saveCerebrasAssignments(admin.id,request);}catch{return json({message:"Cerebras vault unavailable."},503);}
   }
-  if(view!=="agent-credentials")return json({message:"Unknown SIP view."},404);
-  const parsed=z.strictObject({agentId:z.string().min(1).max(128),groqCredentialId:z.uuid().nullable(),
-    newKey:z.strictObject({label:z.string().trim().min(2).max(80),secret:z.string().trim().regex(/^[!-~]{8,2000}$/)}).optional(),
-  }).refine(value=>!value.newKey||!value.groqCredentialId).safeParse(await request.json().catch(()=>null));
-  if(!parsed.success)return json({message:"Invalid credential assignment."},400);
-  try {
-    const {agentId,groqCredentialId,newKey}=parsed.data;
-    const matching=(await credentialProfiles(admin.id)).filter(profile=>profile.id===agentId);
-    if(matching.length!==1)return json({message:"The exact SIP profile is unavailable."},409);
-    const pool=await db({ensureSchema:false});
-    if(newKey){
-      await pool.query(`WITH saved AS (
-        INSERT INTO ai_credentials(id,provider,label,secret_ciphertext,created_by,updated_by)
-        VALUES($1,'GROQ',$2,$3,$4,$4) RETURNING id
-      ) INSERT INTO sip_groq_credentials(connection_id,runtime_agent_id,credential_id,assigned_by)
-      SELECT $5,$6,id,$4 FROM saved
-      ON CONFLICT(connection_id,runtime_agent_id) DO UPDATE SET
-        credential_id=EXCLUDED.credential_id,assigned_by=EXCLUDED.assigned_by,assigned_at=NOW()
-      `,[randomUUID(),newKey.label,encryptCredential(newKey.secret),admin.id,matching[0].connection,agentId]);
-    }else if(!groqCredentialId){
-      await pool.query("DELETE FROM sip_groq_credentials WHERE connection_id=$1 AND runtime_agent_id=$2",[matching[0].connection,agentId]);
-    }else{
-      const result=await pool.query(`
-        INSERT INTO sip_groq_credentials(connection_id,runtime_agent_id,credential_id,assigned_by)
-        SELECT $1,$2,id,$4 FROM ai_credentials WHERE id=$3 AND provider='GROQ'
-        ON CONFLICT(connection_id,runtime_agent_id) DO UPDATE SET
-          credential_id=EXCLUDED.credential_id,assigned_by=EXCLUDED.assigned_by,assigned_at=NOW()
-      `,[matching[0].connection,agentId,groqCredentialId,admin.id]);
-      if(result.rowCount!==1)return json({message:"The selected Groq key is unavailable."},404);
-    }
-    return json({message:"SIP Groq key assignment saved for subsequent calls."});
-  }catch{return json({message:"SIP credential storage is unavailable."},503);}
+  return json({message:"Unknown SIP view."},404);
 }
 
 export async function GET(request: Request) {
@@ -204,28 +159,50 @@ export async function GET(request: Request) {
   const query = new URL(request.url).searchParams;
   const view = query.get("view") ?? "status";
   const office = query.get("pool") === "office";
+  if(view==="groups"){
+    try{
+      const pool=await db({ensureSchema:false});
+      const {settingsFor}=await import("@/qaiser-gateway/sip-config.cjs");
+      const scope=await settingsFor(pool,query.get("connection"),admin.id);
+      const {officeRequest}=await import("@/qaiser-gateway/office/native-office.cjs");
+      const {inboundGroups}=await import("@/qaiser-gateway/office/native-roster.cjs");
+      return json({groups:await inboundGroups(await officeRequest(pool,scope))});
+    }catch{return json({},503)}
+  }
   if(view==="inventory"){
     try {
       const {sipRoster}=await import("@/lib/sip-roster");
-      const profiles=await sipRoster(await db({ensureSchema:false}),admin.id);
-      type WorkerProfile={id:string;remoteAgent:string;enabled:boolean;startedAt?:string;previous?:string;
+      const pool=await db({ensureSchema:false});
+      const [profiles,result,campaignRows,connectionRows]=await Promise.all([
+        sipRoster(pool,admin.id),
+        runtimeRequest(admin.id,{action:"status",historyPage:1},AbortSignal.timeout(3500),"office").catch(()=>null),
+        pool.query("select d.connection_id,d.external_campaign_id as id,d.name,d.id as definition_id,d.intake_state,exists(select 1 from sip_connection_settings cfg where cfg.connection_id=d.connection_id) sip_managed from campaign_definitions d join voip_connections v on v.id=d.connection_id and v.owner_id=d.owner_id where d.owner_id=$1 and v.enabled and v.deleted_at is null and d.deleted_at is null order by d.name",[admin.id]),
+        pool.query("select id,name from voip_connections where owner_id=$1 and enabled and deleted_at is null order by name",[admin.id]),
+      ]);
+      const campaigns=campaignRows.rows,connections=connectionRows.rows;
+      type WorkerProfile={campaignId:string;connection:string;id:string;remoteAgent:string;enabled:boolean;startedAt?:string;previous?:string;
         activeCall?:{id:string;phase?:string;customer?:string;lead?:string}};
+      let healthy=false,intakeEnabled=false;
       const workers=new Map<string,WorkerProfile>();
-      if(profiles.some(p=>p.connection===officeInventory.connection)){
-        const result=await runtimeRequest(admin.id,{action:"status",historyPage:1},AbortSignal.timeout(3500),"office").catch(()=>null);
+      if(profiles.length){
         if(result?.ok){
-          const snapshot=await result.json() as {profiles:WorkerProfile[]};
+          const snapshot=await result.json() as {profiles:WorkerProfile[];healthy:boolean;intakeEnabled:boolean};
+          healthy=snapshot.healthy;intakeEnabled=snapshot.intakeEnabled;
           for(const w of snapshot.profiles)workers.set(w.id,w);
         }
       }
-      return json({profiles:profiles.map(p=>{
-        if(p.connection!==officeInventory.connection)return p;
+      const {savedCapacity}=await import("@/gateway/sip-capacity.cjs");
+      return json({limit:savedCapacity(),campaigns,connections,profiles:profiles.map(p=>{
+
         const w=workers.get(p.id);
-        if(!w||w.remoteAgent!==p.remote)return {...p,state:"OFFLINE",callId:null,startedAt:null};
-        const active=w.activeCall;
-        return {...p,previous:w.previous,phase:active?.phase,customer:active?.customer,lead:active?.lead,
-          state:active?"BUSY":!w.enabled?"DISABLED":p.callId?"NOT_READY":p.state,
-          callId:active?.id,startedAt:active?w.startedAt:null};
+        const match=w&&w.connection===p.connection&&w.remoteAgent===p.remote&&w.campaignId===p.campaign?w:undefined;
+        const active=match?.activeCall;
+        const blocked=!match?'SIP worker mapping unavailable':!healthy?'AI media service unavailable':
+          !intakeEnabled?'Worker intake disabled':!match.enabled?'Worker has not accepted this assignment':'';
+        return {...p,previous:match?.previous,phase:active?.phase,customer:active?.customer,lead:active?.lead,
+          state:active?'BUSY':p.state==='READY'&&blocked?'NOT_READY':p.state,
+          reason:active?'Call in progress':p.reason||blocked,
+          callId:active?.id??p.callId,startedAt:active?match?.startedAt:p.startedAt};
       })});
     } catch {return json({error:"Unable to load SIP assignments."},503);}
   }
@@ -241,18 +218,7 @@ export async function GET(request: Request) {
         link.agent_id===agent.id&&link.connection_id===agent.connection))});
     }catch{return json({message:"Cerebras vault unavailable."},503);}
   }
-  if(view==="agent-credentials"){
-    if(!admin.credentials)return json({message:"Credential permission required."},403);
-    try{
-      const pool=await db({ensureSchema:false});
-      const [agents,keys,links]=await Promise.all([credentialProfiles(admin.id),
-        pool.query("SELECT id,provider,label FROM ai_credentials WHERE provider='GROQ' ORDER BY label"),
-        pool.query("SELECT runtime_agent_id agent_id,connection_id,credential_id,'GROQ' provider FROM sip_groq_credentials"),
-      ]);
-      return json({agents,credentials:keys.rows,assignments:links.rows.filter(link=>agents.some(agent=>
-        agent.id===link.agent_id&&agent.connection===link.connection_id))});
-    }catch{return json({message:"SIP credential storage is unavailable."},503);}
-  }
+  if(view==="agent-credentials")return json({message:"Unknown SIP view."},404);
   if(view==="qaiser-reservations"){
     try {
       const runtime=await runtimeRequest(admin.id,{action:"status"});
@@ -320,7 +286,7 @@ export async function GET(request: Request) {
     }).safeParse({page:query.get("page") ?? 1,size:query.get("pageSize") ?? 10,
       outcome:query.get("outcome") ?? "",search:query.get("search") ?? ""});
     if (!filter.success) return json({error:"Invalid history filters"},400);
-    try { return json(await sipHistoryOverview({...filter.data,actor:admin.id,search:filter.data.search.toLowerCase(),...(office && {office}),...(query.get("pool")==="all" && {all:true})})); }
+    try { return json(await sipHistoryOverview({...filter.data,actor:admin.id,connection:query.get("connection")??undefined,search:filter.data.search.toLowerCase(),...(office && {office}),...(query.get("pool")==="all" && {all:true})})); }
     catch { return json({error:"Call history could not be loaded"},503); }
   }
   if (view === "scripts") {
@@ -482,6 +448,22 @@ export async function PATCH(request: Request) {
 export async function POST(request: Request) {
   const admin = await groqConsoleAdmin();
   if (!admin?.superAdmin || !isSameRequestOrigin(request)) return json({ error: "SIP administrator access required" }, 403);
+  if(new URL(request.url).searchParams.get("view")==="manage"){
+    let availability=false;
+    try{
+      const {manage}=await import("@/qaiser-gateway/office/manage.cjs");
+      const input=await request.json();
+      let service=null;
+      availability=['enable','disable'].includes(input.action);
+      if(input.action==='enable'){
+        const response=await runtimeRequest(admin.id,{action:'status',historyPage:1},AbortSignal.timeout(5000),'office').catch(()=>null);
+        if(!response?.ok)return json({error:'SIP worker unavailable. No agents enabled.'},503);
+        service=await response.json();
+      }
+      const result=await manage(await db({ensureSchema:false}),admin.id,input,service);
+      return json({ok:true,...result});
+    }catch{return json({error:availability?"Availability update failed. Check VICIdial access and the selected profiles.":"Assignment not confirmed. Synchronize and verify inactive native blocks before retrying."},409)}
+  }
   const id = call.safeParse(new URL(request.url).searchParams.get("id"));
   if (!id.success) return json({ error: "Invalid call ID" },400);
   try {

@@ -20,7 +20,7 @@ test('saved revisions are pinned per session and scoped by account',()=>{
  assert.equal(decide(state({},edit)).speech,'Good evening.');
  assert.deepEqual(a.script.waits,[10,4,3]);
  assert.equal(decide(a,'hi').speech,'Which city?');
- assert.notEqual(decide(a,'please repeat').speech,'Which city?');
+ assert.equal(decide(a,'please repeat').speech,'Which city?');
  assert.equal(a.asked.intro,1);
  assert.equal(decide(a,'',{unclear:true}).speech,'Rail or road?');
  assert.equal(decide(a,'road').speech,'Want the desk?');
@@ -31,7 +31,10 @@ test('saved revisions are pinned per session and scoped by account',()=>{
 test('FAQ and second unknown cannot qualify a caller',()=>{
  const s=state({},survey);
  for(const t of ['','hello','York','rail','maybe'])decide(s,t);
- assert.equal(faqReply(s,'At noon.').action,'hangup');
+ assert.equal(decide(s,'When does it start?').action,'faq');
+ assert.equal(faqReply(s,'At noon.').speech,'At noon.');
+ assert.equal(s.qualifications.ticket,undefined);
+ assert.equal(decide(s,'maybe').action,'hangup');
  assert.equal(s.qualifications.ticket,'UNKNOWN');
  assert.equal(s.asked.ticket,2);
 });
@@ -64,4 +67,53 @@ test('plain spoken questions and indirect instructions need no labels',()=>{
  assert.equal(decide(s,'hello').speech,'Do you have your ticket?');
  assert.equal(decide(s,'yes').speech,'Which platform are you on?');
  assert.equal(decide(s,'two').speech,'Enjoy the journey.');
+});
+test('interruptions before opening, during branching, and at consent preserve progress',()=>{
+ const s=state({},survey);
+ assert.equal(decide(s,'What time?').speech,'At noon. Which city?');
+ decide(s,'York');
+ assert.equal(decide(s,'What time?').speech,'At noon.');
+ assert.deepEqual(s.answers,{intro:'York'});
+ decide(s,'rail');
+ assert.equal(decide(s,'What time?').speech,'At noon.');
+ assert.equal(s.asked.ticket,1);
+ assert.equal(decide(s,'yes').speech,'Want the desk?');
+ assert.equal(decide(s,'What time?').speech,'At noon.');
+ assert.equal(s.stage,'consent');
+ assert.equal(s.consent,undefined);
+ assert.equal(decide(s,'yes',{available:true,offerPlayed:false}).action,'hangup');
+});
+test('script-specific FAQ IDs, memory, pending question and unsupported replies',()=>{
+ const source=survey.replace('Q:','Q17:')+'\nInclude the pending question.';
+ const s=state({},source);
+ decide(s);
+ assert.equal(decide(s,'When does it start?').action,'faq');
+ const request=require('../qaiser-gateway/office/bots.cjs').faqRequest(source,'When does it start?',null,'test',s);
+ assert.match(request.messages[1].content,/"id":17/);
+ assert.equal(faqReply(s,s.script.byId.get(17)).speech,'At noon. Which city?');
+ decide(s,'York');
+ assert.equal(decide(s,'What time?').speech,'At noon. Rail or road?');
+ assert.equal(decide(s,'What is the price?').action,'faq');
+ assert.equal(faqReply(s,'A made-up price').speech,'');
+ assert.equal(s.stage,'mode');
+ assert.deepEqual(s.completed,['intro']);
+});
+test('silence follows only the pinned script with no default spoken prompts',()=>{
+ for(const extra of ['', '\nFollow-up 1: After 8 seconds, "Still travelling?"\nIf the caller is silent for 6 seconds, say "Need time?"\nSilence closing: Safe journey.']){
+   const s=state({},survey+extra);
+   decide(s);decide(s,'hello');
+   if(extra)assert.deepEqual(s.script.waits,[8,6,3]);
+   const replies=[1,2,3].map(silence=>decide(s,'',{silence}));
+   assert.deepEqual(replies.map(r=>r.speech),extra?['Still travelling?','Need time?','Safe journey.']:['','','']);
+   assert.equal(replies[2].action,'hangup');
+ }
+});
+test('inline questions and silent timeouts use the assigned script only',()=>{
+ const script='Opening: wait for caller\nQuestion place: Where next?\nIf the customer asks "Which platform?" say "Platform nine."\nSilence 1: Remain silent\nSilence closing: Hang up';
+ const s=state({},script);
+ assert.equal(decide(s,'Which platform?').speech,'Platform nine. Where next?');
+ assert.equal(decide(s,'Where is the train?').action,'faq');
+ assert.equal(faqReply(s,s.script.byId.get(1)).speech,'Platform nine.');
+ assert.equal(decide(s,'',{silence:1}).speech,'');
+ assert.equal(decide(s,'',{silence:3}).speech,'');
 });

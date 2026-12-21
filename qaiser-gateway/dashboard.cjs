@@ -53,7 +53,7 @@ function createDashboard({ config, configFile, runtime, assignments, sessions, r
       ? campaignScripts.resolve(agent, agent.campaignId || activeRoutingCampaign)?.agent.session?.script
       : agent.session?.script;
     return ({
-    id: agent.id, type: 'SIP', provider:agent.provider ?? manifestProvider, remoteAgent: agent.remoteAgent, name: agent.session?.name || agent.id, enabled: agent.enabled,
+    id: agent.id, connection:agent.connectionId, type: 'SIP', provider:agent.provider ?? manifestProvider, remoteAgent: agent.remoteAgent, name: agent.session?.name || agent.id, enabled: agent.enabled,
     campaignId: registeredProfiles ? agent.campaignId ?? null : agent.campaignId || activeRoutingCampaign,
     routeEligible: registeredProfiles ? Boolean(agent.campaignId) : (agent.campaignId || activeRoutingCampaign) === activeRoutingCampaign,
     scriptMode: agent.scriptMode || (agent.session?.script ? 'override' : 'inherited'),
@@ -303,7 +303,7 @@ function createDashboard({ config, configFile, runtime, assignments, sessions, r
       historyPage: historyPage || 1, historyPages: Math.max(1, Math.ceil(calls.length / 10)),
       capacity: { total: config.expandedReservations ? profiles.length : config.capacity, enabled: profiles.filter(p => p.enabled).length, ready: count('READY'),
         busy: count('BUSY'), disabled: count('DISABLED'), concurrent: sessions.size,
-        available: Math.min(count('READY'), Math.max(0, config.capacity - sessions.size)), completed: calls.length },
+        available: Math.min(count('READY'), Math.max(0, (config.liveCapacity?require('../gateway/sip-capacity.cjs').savedCapacity():config.capacity) - sessions.size)), completed: calls.length },
     } };
   };
 }

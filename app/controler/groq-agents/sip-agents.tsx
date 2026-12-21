@@ -1,11 +1,10 @@
 "use client";
 
 import { SipCerebrasAssignments } from "@/app/components/sip-cerebras-assignments";
-import { AgentCredentialAssignments } from "@/app/components/agent-credential-assignments";
 import { scriptCharacterCount, SCRIPT_MAX_CHARACTERS } from "@/lib/script-length";
 import Image from "next/image";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { FiActivity, FiCheckCircle, FiChevronRight, FiHeadphones, FiKey, FiPhone, FiUsers } from "react-icons/fi";
+import { FiLayers, FiPlay, FiPause, FiSquare, FiRefreshCw, FiActivity, FiCheckCircle, FiChevronRight, FiHeadphones, FiKey, FiPhone, FiUsers } from "react-icons/fi";
 import { DashboardKpis, Donut, BarChart } from "@/app/components/dashboard-analytics";
 import { SipLiveCall, callDuration, useCallClock } from "./sip-live-call";
 import { ConsoleModal } from "./console";
@@ -13,6 +12,7 @@ import { SipDisplayForm, displayEndpoint, type SipDisplay } from "./sip-profile-
 import { ReadyHistory, type HistoryCall } from "./ready-history";
 import { sipOutcome, sipOutcomeFilters } from "./ready-outcomes";
 import { AgentStatus, agentStatusPriority, ReadyCarousel } from "./ready-carousel";
+import ui from "./ready-workspace.module.css";
 import styles from "./page.module.css";
 
 const endpoint = "/api/admin/groq-console/sip";
@@ -52,10 +52,11 @@ function SipOverview({ analytics, capacity, admissible }: { analytics?: Analytic
   })} /></ReadyCarousel>;
 }
 
-function SipAnalytics({ analytics, capacity }: { analytics?: Analytics; capacity: Snapshot["capacity"] }) {
+function SipAnalytics({ analytics, capacity }: { analytics?: Analytics; capacity: Snapshot["capacity"] & {pending?:number;spare?:number;waiting?:number} }) {
   const campaigns = analytics?.campaigns ?? [];
   const states = [
     {label:"Ready",value:capacity.ready},{label:"Busy",value:capacity.busy},{label:"Disabled",value:capacity.disabled},
+    {label:"Pending native user",value:capacity.pending??0},{label:"Spare",value:capacity.spare??0},{label:"Not ready",value:capacity.waiting??0},
   ].filter(state => state.value > 0);
   if (!campaigns.length && !states.length) return null;
   return <section className={`dashboard-analytics-grid ${styles.readyAnalytics}`} aria-label="SIP analytics">
@@ -173,11 +174,48 @@ async function loadSipDetails(call:HistoryCall,signal:AbortSignal) {
 }
 
 export function SipConnectionDashboard({query}:{query:string}) {
-  const [credentialMessage,setCredentialMessage]=useState("");
-  const [showCredentials,setShowCredentials]=useState(false);
   const [showCerebras,setShowCerebras]=useState(false);
-  type Member={id:string;name:string;avatar?:string;remote:string;campaign:string|null;connection:string;dialer:string;
-    state:State|"NOT_READY";destination:string;keyed:boolean;callId?:string;startedAt?:string;phase?:string;previous?:string;customer?:string;lead?:string};
+  type Member={reason:string;mapping:string;configured:boolean;id:string;name:string;avatar?:string;remote:string;campaign:string|null;connection:string;dialer:string;
+    state:State|"NOT_READY"|"PENDING"|"SPARE";destination:string;keyed:boolean;callId?:string;startedAt?:string;phase?:string;previous?:string;customer?:string;lead?:string};
+  const [connections,setConnections]=useState<{id:string;name:string}[]>([]);
+  const [account,choose]=useState("");
+  const [limit,setLimit]=useState(0);
+  const [remote,setRemote]=useState("");
+  const connection=account||connections[0]?.id;
+  const [selected,select]=useState<string[]>([]);
+  const [campaigns,setCampaigns]=useState<{id:string;name:string;connection_id:string;definition_id:string;intake_state:string;sip_managed:boolean}[]>([]);
+  const [campaign,setCampaign]=useState("");
+  const [saving,save]=useState(false);
+  const [notice,notify]=useState("");
+  const [campaignFilter,filterCampaign]=useState("");
+  const [statusFilter,filterStatus]=useState("");
+  const [revision,reload]=useState(0);
+  async function intake(campaignId:string,action:string){
+    save(true);
+    try{
+      const response=await fetch("/api/admin/campaigns",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({campaignId,action:action.toLowerCase()+"-intake"})});
+      const result=await response.json();
+      if(!response.ok)throw Error(result.error);
+      notify(result.message);
+    }catch(error){notify(error instanceof Error?error.message:"Unable to change intake")}
+    finally{reload(n=>n+1);save(false)}
+  }
+  async function manage(action:string,ids=selected){
+    save(true);
+    try{
+      const result=await fetch(endpoint+"?view=manage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action,ids,campaign,connection,remote})});
+      const data=await result.json();
+      if(!result.ok)throw Error(data.error);
+      reload(n=>n+1);
+      if(action==="enable"||action==="disable"){
+        const reasons=[...new Set<string>(data.skipped.map((item:{reason:string})=>item.reason))];
+        notify(data.changed+" "+(action==="enable"?"enabled":"disabled")+". "+(data.skipped.length?data.skipped.length+" skipped. "+reasons.join(". "):""));
+      }else notify(action==="assign"?"Assignment saved disabled. Check native campaign status before enabling.":"Saved. Refreshing native status…");
+      select([]);
+    }catch(e){notify(e instanceof Error?e.message:"Unable to update agents")}
+    finally{save(false)}
+  }
   const [members,setMembers]=useState<Member[]>([]);
   const [failed,setFailed]=useState(false);
   const [live,setLive]=useState<Member>();
@@ -190,26 +228,33 @@ export function SipConnectionDashboard({query}:{query:string}) {
         const response=await fetch(endpoint+"?view=inventory",{cache:"no-store",signal:AbortSignal.any([abort.signal,AbortSignal.timeout(6500)])});
         if(!response.ok)throw Error();
         const data=await response.json();
-        if(!abort.signal.aborted){setMembers(data.profiles);setFailed(false);}
+        if(!abort.signal.aborted){setMembers(data.profiles);setCampaigns(data.campaigns);setLimit(data.limit);setConnections(data.connections);setFailed(false);}
       }catch{if(!abort.signal.aborted)setFailed(true);}
-      if(!abort.signal.aborted)timer=setTimeout(refresh,1500);
+      if(!abort.signal.aborted)timer=setTimeout(refresh,document.hidden?5000:1000);
     }
     void refresh();
     return ()=>{abort.abort();clearTimeout(timer);};
-  },[]);
+  },[revision]);
   const groups=new Map<string,Member[]>();
   for(const member of members){
+    if(member.connection!==connection)continue;
+    if(campaignFilter&&member.campaign!==campaignFilter)continue;
+    if(statusFilter==="ENABLED"?!member.configured:statusFilter&&member.state!==statusFilter)continue;
     if(query.trim()&&![member.name,member.remote,member.campaign,member.dialer,member.id].some(x=>x?.toLowerCase().includes(query.trim().toLowerCase())))continue;
     const group=groups.get(member.connection)??[];
     group.push(member);
     groups.set(member.connection,group);
   }
-  const concurrent=members.filter(m=>m.callId).length;
-  const ready=members.filter(m=>m.state==="READY").length;
-  const busy=members.filter(m=>m.state==="BUSY").length;
+  const scoped=members.filter(m=>m.connection===connection);
+  const visible=groups.get(connection)??[];
+  const concurrent=scoped.filter(m=>m.callId).length;
+  const ready=scoped.filter(m=>m.state==="READY").length;
+  const busy=scoped.filter(m=>m.state==="BUSY").length;
   const [totalCalls,setTotalCalls]=useState(0);
-  const capacity={total:members.length,enabled:busy+ready,ready,busy,disabled:members.length-busy-ready,concurrent,available:ready,completed:totalCalls};
+  const capacity={pending:scoped.filter(m=>m.state==="PENDING").length,spare:scoped.filter(m=>m.state==="SPARE").length,waiting:scoped.filter(m=>m.state==="NOT_READY").length,total:scoped.length,enabled:scoped.filter(m=>m.configured).length,ready,busy,disabled:scoped.filter(m=>m.state==="DISABLED").length,concurrent,available:Math.min(ready,Math.max(0,limit-concurrent)),completed:totalCalls};
   const history=useCallback(async(params:URLSearchParams,signal:AbortSignal)=>{
+    if(!connection)return {total:0,calls:[]};
+    params.set("connection",connection);
     params.set("view","history");params.set("pool","all");
     const result=await fetch(`${endpoint}?${params}`,{signal,cache:"no-store"});
     if(!result.ok)throw Error("SIP history unavailable");
@@ -219,23 +264,77 @@ export function SipConnectionDashboard({query}:{query:string}) {
       const officeCall=/^(?:904|91)/.test(call.id);
       const profile=members.find(item=>item.id===call.agentId);
       return {id:call.id,agentId:call.agentId,name:profile?.name??call.agentId,avatar:profile?.avatar,
-        campaign:`${officeCall?"Office":"Qaiser"} · ${call.campaignId??"Unassigned"}`,
+        campaign:`${profile?.dialer??(officeCall?"Office":"Qaiser")} · ${call.campaignId??"Unassigned"}`,
         start:call.startedAt,end:call.endedAt,duration:call.duration,outcome:sipOutcome(call.reason)};
     })};
-  },[members]);
+  },[members,connection]);
   return <section className={styles.sipSurface} aria-label="SIP connections">
     {failed && <p role="alert">SIP status unavailable. Showing the last known inventory.</p>}
     {!failed&&members.length>0&&<SipOverview capacity={capacity}/>}
+    <fieldset disabled={saving||failed} className={ui.panel}>
+      <legend className={ui.sr}>Campaign assignments</legend>
+      <div className={ui.heading}><h2><FiLayers aria-hidden="true"/> Campaign assignments</h2>
+        <span className={ui.count}>{selected.length} selected</span>
+        {members.length>0 && <button className="admin-outline" type="button" aria-haspopup="dialog" onClick={()=>setShowCerebras(true)}>
+          <FiKey aria-hidden="true"/> Assign Cerebras keys
+        </button>}
+        <button className="admin-outline" onClick={()=>manage("sync")}><FiRefreshCw aria-hidden="true"/> Sync native users</button>
+      </div>
+      <div className={ui.filters}>
+        <label>Connection<select aria-label="VICIdial connection" value={connection??""} onChange={e=>{choose(e.target.value);filterCampaign("");filterStatus("");select([]);setCampaign("");setRemote("")}}>
+          {connections.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
+        </select></label>
+        <label>Campaign<select aria-label="Filter by campaign" value={campaignFilter} onChange={e=>{filterCampaign(e.target.value);select([])}}>
+          <option value="">All campaigns</option>
+          {campaigns.filter(c=>c.connection_id===connection).map(c=><option key={c.id} value={c.id}>{c.name} · {c.id}</option>)}
+        </select></label>
+        <label>Agent status<select aria-label="Filter by status" value={statusFilter} onChange={e=>{filterStatus(e.target.value);select([])}}>
+          <option value="">All statuses</option>
+          {Object.entries({ENABLED:"Enabled",DISABLED:"Disabled",PENDING:"Pending native user",SPARE:"Unallocated spare",READY:"Ready",BUSY:"In call",NOT_READY:"Not ready"}).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+        </select></label>
+      </div>
+      <div className={ui.bulk}>
+        <button className="admin-outline" onClick={()=>select(visible.map(m=>m.id))}>Select all {visible.length}</button>
+        <button className="admin-outline" disabled={!visible.length} onClick={()=>manage("enable",visible.map(m=>m.id))}>Enable all eligible</button>
+        <button className="admin-outline" disabled={!visible.length} onClick={()=>manage("disable",visible.map(m=>m.id))}>Disable all {visible.length}</button>
+        <button className="admin-outline" disabled={!selected.length} onClick={()=>select([])}>Clear selection</button>
+      </div>
+      <div className={ui.assign}>
+        <select aria-label="Campaign" value={campaign} onChange={e=>setCampaign(e.target.value)}>
+          <option value="">Choose campaign</option>
+          {campaigns.filter(c=>c.connection_id===connection).map(c=><option value={c.id} key={c.id}>{c.name} · {c.id}</option>)}
+        </select>
+        <button className="admin-primary" disabled={!selected.length||!campaign} onClick={()=>manage("assign")}>Assign</button>
+        <button className="admin-outline" disabled={!selected.length||!!campaign} onClick={()=>manage("assign")}>Remove from campaign</button>
+        {["enable","disable"].map((a,i)=><button className="admin-outline" key={a} disabled={!selected.length} onClick={()=>manage(a)}>{["Enable","Disable"][i]}</button>)}
+      </div>
+      {selected.length===1&&<div className={ui.mapping}><input aria-label="Native agent ID" placeholder="Native agent ID" value={remote} onChange={e=>setRemote(e.target.value)}/><button className="admin-outline" disabled={!remote} onClick={()=>manage("map")}>Map user</button></div>}
+      <p role="status">{saving?"Checking assignments…":notice}</p>
+    </fieldset>
+    <div className={ui.intakes}>
+      {campaigns.filter(c=>c.sip_managed&&c.connection_id===connection&&(!campaignFilter||campaignFilter===c.id)&&members.some(m=>m.connection===connection&&m.campaign===c.id)).map(c=>
+        <div className={ui.intake} key={c.definition_id}>
+          <div><strong>{c.id}</strong><span data-intake={c.intake_state}>{String(c.intake_state).toLowerCase()}</span></div>
+          <div role="group" aria-label={c.id+" intake"}>
+          {["Start","Pause","Stop"].map(action=><button type="button" className="admin-outline" disabled={saving||failed} key={action}
+            aria-label={action+" Intake for "+c.id} onClick={()=>intake(c.definition_id,action)}>
+            {action==="Start"?<FiPlay/>:action==="Pause"?<FiPause/>:<FiSquare/>}{action}</button>)}</div>
+        </div>)}
+    </div>
+    {!failed&&!visible.length&&scoped.length>0&&<p>No agents match these filters.</p>}
     {[...groups].map(([id,group])=><details open key={id} className={`${styles.connectionAccordion} ${styles.agentAccordion}`}>
-      <summary>{group[0].dialer} <span>{group.length} agents</span><FiChevronRight aria-hidden="true"/></summary>
+      <summary><FiHeadphones aria-hidden="true"/>{group[0].dialer} <span>{group.length} agents</span><FiChevronRight aria-hidden="true"/></summary>
       <ReadyCarousel label={group[0].dialer}>{group.sort((a,b)=>agentStatusPriority(a.state)-agentStatusPriority(b.state)).map(m=>
-        <article key={m.id} data-live-state={failed?"OFFLINE":m.state} className={`admin-card ${styles.card} ${styles.liveCard}`}>
+        <article key={m.id} data-selected={selected.includes(m.id)} data-live-state={failed?"OFFLINE":m.state} className={`admin-card ${styles.card} ${styles.liveCard}`}>
           <div className={styles.cardHeader}><div className={styles.identity}>
             <Image unoptimized src={m.avatar||"/logo.png"} alt="" width={56} height={56}/>
-            <div><h3>{m.name}</h3><p>{m.dialer} · SIP</p></div>
-          </div><AgentStatus state={failed?"OFFLINE":m.state} label={failed?undefined:m.phase??(m.state==="DISABLED"?"Disabled":m.state==="NOT_READY"?"Not ready":undefined)}/></div>
+            <input type="checkbox" aria-label={"Select "+m.name} checked={selected.includes(m.id)} onChange={e=>select(e.target.checked?[...selected,m.id]:selected.filter(id=>id!==m.id))}/>
+            <div><h3>{m.name}</h3><p>Remote agent {m.remote||"—"}</p></div>
+          </div><AgentStatus state={failed?"OFFLINE":m.state} label={failed?undefined:m.phase??(m.state==="PENDING"?"Pending native user":m.state==="SPARE"?"Spare":m.state==="DISABLED"?"Disabled":m.state==="NOT_READY"?"Not ready":undefined)}/></div>
           <dl className={styles.status}>
-            <div><dt>Remote Agent</dt><dd>{m.remote||"Pending"}</dd></div>
+            <div><dt>Mapping</dt><dd>{m.mapping}</dd></div>
+            {m.reason&&<div className={ui.reason}><dt>Status</dt><dd>{m.reason}</dd></div>}
+            <div><dt>Enabled</dt><dd>{m.configured?"Yes":"No"}</dd></div>
             <div><dt>Campaign</dt><dd>{m.campaign||"Unassigned"}</dd></div>
             <div><dt>SIP destination</dt><dd>{m.destination}</dd></div>
             <div><dt>Cerebras key</dt><dd>{m.keyed?"Assigned":"Unassigned"}</dd></div>
@@ -244,20 +343,12 @@ export function SipConnectionDashboard({query}:{query:string}) {
             {m.previous&&<div><dt>Previous call</dt><dd>{sipOutcome(m.previous).label}</dd></div>}
             {!failed&&m.startedAt&&<div><dt>Duration</dt><dd>{callDuration(m.startedAt,now)}</dd></div>}
           </dl>
-          <div className={styles.actions}><button className="admin-outline" disabled={!m.callId||failed} onClick={()=>setLive(m)}>View Live Call</button></div>
+          <div className={styles.actions}><button className="admin-outline" disabled={saving||failed} onClick={()=>manage(m.configured?"disable":"enable",[m.id])}>{m.configured?"Disable":"Enable"}</button><button className="admin-outline" disabled={!m.callId||failed} onClick={()=>setLive(m)}>View Live Call</button></div>
         </article>)}</ReadyCarousel>
     </details>)}
     {live?.callId&&<SipLiveCall key={live.callId} close={()=>setLive(undefined)} id={live.callId} agentId={live.id} name={live.name} avatar={live.avatar} campaign={live.campaign}/>}
-    {members.length>0 && <details onToggle={event=>setShowCredentials(event.currentTarget.open)}>
-      <summary>Assign SIP Groq keys</summary>
-      {showCredentials && <AgentCredentialAssignments endpoint={endpoint+"?view=agent-credentials"} onAction={setCredentialMessage}/>}
-      {credentialMessage && <p role="status">{credentialMessage}</p>}
-    </details>}
-    {members.length>0 && <button className="admin-outline" type="button" onClick={()=>setShowCerebras(true)}>
-      <FiKey aria-hidden="true"/> Assign SIP Cerebras keys
-    </button>}
     {showCerebras && <ConsoleModal title="Assign SIP Cerebras keys" close={()=>setShowCerebras(false)}
-      summary={<p>Select SIP agents and assign keys from the Cerebras vault.</p>}>
+      summary={<p data-key-vault="">Select agents, then choose keys in priority order.</p>}>
       <SipCerebrasAssignments/>
     </ConsoleModal>}
     {!failed&&members.length>0&&<SipAnalytics capacity={capacity}/>}

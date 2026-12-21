@@ -2357,6 +2357,16 @@ export async function transferVicidialCall(callId: string) {
     )
       throw Error("Required campaign lead fields are missing");
     if (saved.transferInGroup) live.transferInGroup = saved.transferInGroup;
+    if (settings.transferGroups?.length) {
+      if (settings.transferGroups[0] !== live.transferInGroup)
+        throw Error("Campaign transfer priorities do not match the pinned primary destination");
+      const { selectGroup } = await import("../qaiser-gateway/office/transfer-priority.cjs");
+      const route = await selectGroup({
+        api: (fields: Record<string, string>) =>
+          vicidialRequest(call.server_url, call.username, key, fields, false, 1500),
+      }, settings.transferGroups);
+      live.transferInGroup = route.group;
+    }
     const current = parseVicidialTable(
       await vicidialRequest(call.server_url, call.username, key, {
         function: "agent_status",

@@ -58,8 +58,9 @@ function campaignControls(settings={}) {
 
 function unifiedCampaignReader(database, officeCerebras = false) {
   let lastPublication;
-  return async (connection,campaign,executor=database)=>{
-    const {rows:[row]}=await executor.query(`
+  return async (connection,campaign,executor=database,locked)=>{
+    if(locked&&(locked.connection_id!==connection||locked.external_campaign_id!==campaign||locked.intake_state!=='RUNNING'))return;
+    const {rows:[row]}=locked?{rows:[locked]}:await executor.query(`
       SELECT d.script,d.settings,d.transfer_in_group,d.intake_state
       FROM campaign_definitions d
       JOIN voip_connections v ON v.id=d.connection_id AND v.owner_id=d.owner_id AND v.enabled AND v.deleted_at IS NULL
@@ -69,7 +70,10 @@ function unifiedCampaignReader(database, officeCerebras = false) {
     const revision=createHash('sha256').update(JSON.stringify([connection,campaign,row.script,row.settings,row.transfer_in_group])).digest('hex');
     if(lastPublication?.revision===revision) return lastPublication;
     const compiled=compileApprovedCampaign(row.script,row.settings?.scriptSections, officeCerebras);
-    if(officeCerebras)compiled.transferGroup=row.transfer_in_group;
+    if(officeCerebras){
+      compiled.transferGroup=row.transfer_in_group;
+      if(row.settings?.transferGroups)compiled.transferGroups=Object.freeze([...row.settings.transferGroups]);
+    }
     lastPublication = { connection,campaign,source:row.script,executionSource:compiled.core,compiled,revision,
       callControls:campaignControls(row.settings) };
     return lastPublication;

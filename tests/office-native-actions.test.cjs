@@ -2,7 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {actions}=require('../qaiser-gateway/office/actions.cjs');
 const {evidence}=require('../qaiser-gateway/office/native-evidence.cjs');
-const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://nsbpo.srws.cc',extension:'9040',externalExtension:'99370'};
+const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://shahvex.srws.cc',extension:'9040',externalExtension:'99370'};
 const group='Closerinbound';
 const row=(campaign,code='V0123',id='234.456')=>'<tr>'+['1','2026-12-18 16:38:19','59','XFER','78655',campaign,'55002','8','AGENT','phone',code+' CAMPAIGN_CID',id].map(x=>'<td>'+x+'</td>').join('')+'</tr>';
 function fixture({arrival=false,refuse=false,mismatch=false}={}){
@@ -11,6 +11,7 @@ function fixture({arrival=false,refuse=false,mismatch=false}={}){
  history:{actions:[{action:'transfer',turnId:'turn',consent:true,qualifications:{age:'PASS'}}]}};
  const commands=[];
  const api={
+ async view(){return "ADMINISTRATION: In-Groups<tr><td>"+group+"</td><td>Team</td><td>1</td><td></td><td>Y</td></tr>"},
  async leadHistory(){return row('BOTS')+(arrival?row(group):'')},
  async api(f){
   if(f.function==='callid_info')return '';
@@ -67,7 +68,7 @@ test('remote control uses agent API and readback remains on non-agent API',async
  try{
   process.env.CREDENTIAL_ENCRYPTION_KEY=secret;
   global.fetch=async url=>{paths.push(new URL(url).pathname);return new Response('fixture')};
-  const client=await require('../qaiser-gateway/office/native-office.cjs').officeRequest({query:async()=>({rows:[{server_url:scope.origin,username:'fixture',secret_ciphertext:[iv,c.getAuthTag(),data].map(x=>x.toString('base64')).join('.')}]})});
+  const client=await require('../qaiser-gateway/office/native-office.cjs').officeRequest({query:async()=>({rows:[{server_url:scope.origin,username:'fixture',secret_ciphertext:[iv,c.getAuthTag(),data].map(x=>x.toString('base64')).join('.')}]})},scope);
   for(const stage of ['HANGUP','INGROUPTRANSFER'])await client.api({function:'ra_call_control',stage});
   await client.api({function:'logged_in_agents'});
   assert.deepEqual(paths,['/agc/api.php','/agc/api.php','/vicidial/non_agent_api.php']);

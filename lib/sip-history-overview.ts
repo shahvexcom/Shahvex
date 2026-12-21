@@ -1,7 +1,7 @@
 import "server-only";
 import { db } from "./database";
 import { readdir, readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, createReadStream } from "node:fs";
 import { dirname, join } from "node:path";
 import { readSipDisplayProfiles, sipDisplayIds } from "./sip-display-profiles";
 import { sipOutcome } from "@/app/controler/groq-agents/ready-outcomes";
@@ -10,7 +10,7 @@ import officeInventory from "../qaiser-gateway/office/inventory.json";
 
 const officeCallId = /^(?:904[0-9]|91[0-9]{2})[a-f0-9]{4}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const qaiserCallId = /^(?:903[0-4]|905[0-9])[a-f0-9]{4}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-type Entry = { id:string; agentId:string; campaignId?:string; startedAt:string; endedAt:string; duration?:number; reason?:string };
+type Entry = { dialerId?:string; id:string; agentId:string; campaignId?:string; startedAt:string; endedAt:string; duration?:number; reason?:string };
 
 export function officeSipKeyFile() {
   return process.env.SHAHVEX_OFFICE_SIP_DASHBOARD_KEY_FILE || join(process.cwd(),".data","office-sip-runtime","dashboard.key");
@@ -29,7 +29,7 @@ function isDiagnosticRecord(record: { connection?: string; campaignId?: string; 
 async function diagnosticProfiles(actor?: string) {
   if (!actor) return new Set<string>();
   const { rows } = await (await db({ensureSchema:false})).query(
-    "SELECT b.agent_id FROM voip_agent_assignments b JOIN voip_connections v ON v.id=b.connection_id AND v.owner_id=b.owner_id WHERE b.owner_id=$1 AND b.campaign_id='204' AND b.routing_destination='9030' AND v.deleted_at IS NULL",
+    "SELECT b.agent_id FROM voip_agent_assignments b JOIN voip_connections v ON v.id=b.connection_id AND v.owner_id=b.owner_id WHERE b.owner_id=$1 AND b.agent_id='ddb9dbd9-e1e6-41e3-a3e0-42e9f4f02e5f' AND v.deleted_at IS NULL",
     [actor],
   );
   return new Set<string>(rows.map(row=>row.agent_id));
@@ -75,7 +75,7 @@ async function sipHistoryEntries({outcome,search,office,actor}: {outcome:string;
         if (dir===join(diagnosticRuntime(),"history") && (!isDiagnosticRecord(record) || !diagnosticIds.has(record.agentId))) return;
         if (record.callId !== file.name.slice(0,-5) || (!agentIds.has(record.agentId) && !expandedIdentity)
           || !Number.isFinite(Date.parse(record.startedAt)) || !Number.isFinite(Date.parse(record.endedAt))) return;
-        return {id:record.callId,agentId:record.agentId,startedAt:record.startedAt,endedAt:record.endedAt,
+        return {id:record.callId,dialerId:record.dialerId,agentId:record.agentId,startedAt:record.startedAt,endedAt:record.endedAt,
           campaignId:typeof record.campaignId==="string" ? record.campaignId : undefined,
           duration:Number.isFinite(record.durationSeconds) ? record.durationSeconds : undefined,
           reason:typeof record.endReason==="string" ? record.endReason : undefined} satisfies Entry;
@@ -87,10 +87,18 @@ async function sipHistoryEntries({outcome,search,office,actor}: {outcome:string;
     && (!search || names.get(entry.agentId)?.includes(search) || entry.agentId.includes(search)));
 }
 
-export async function sipHistoryOverview({page,size,outcome,search,office=false,all=false,actor}: {
-  page:number;size:number;outcome:string;search:string;office?:boolean;all?:boolean;actor?:string;
+export async function sipHistoryOverview({page,size,outcome,search,office=false,all=false,actor,connection}: {
+  page:number;size:number;outcome:string;search:string;office?:boolean;all?:boolean;actor?:string;connection?:string;
 }) {
   const matches=(await Promise.all((all ? [false,true] : [office]).map(pool=>sipHistoryEntries({outcome,search,office:pool,actor})))).flat();
+  if(connection){
+    const {rows}=await (await db({ensureSchema:false})).query('SELECT agent_id FROM voip_agent_assignments WHERE owner_id=$1 AND connection_id=$2',[actor,connection]);
+    const ids=new Set(rows.map(row=>row.agent_id));
+    for(let i=matches.length-1;i>=0;i--){
+      const item=matches[i];
+      if(item.dialerId?item.dialerId!==connection:connection!==officeInventory.connection&&!ids.has(item.agentId))matches.splice(i,1);
+    }
+  }
   matches.sort((a,b)=>Date.parse(b.startedAt)-Date.parse(a.startedAt) || b.id.localeCompare(a.id));
   return {calls:matches.slice((page-1)*size,page*size),total:matches.length};
 }
@@ -122,10 +130,18 @@ export async function archivedSipCall(id:string, recording:boolean, request:Requ
     const end=parts?.[1]&&parts[2]?Math.min(size-1,Number(parts[2])):size-1;
     if(range&&(!parts||(!parts[1]&&!parts[2])||start>end||!Number.isSafeInteger(start)))
       return new Response(null,{status:416,headers:{...headers,"Content-Range":"bytes */"+size}});
-    const {createReadStream}=await import("node:fs");
-    const {Readable}=await import("node:stream");
+    const source=createReadStream(audio,{start,end});
+    const chunks=source[Symbol.asyncIterator]();
+    const body=new ReadableStream<Uint8Array>({
+      async pull(controller){
+        const chunk=await chunks.next();
+        if(chunk.done)controller.close();
+        else controller.enqueue(chunk.value);
+      },
+      cancel(){source.destroy();}
+    });
     const download=new URL(request.url).searchParams.get("download")==="1";
-    return new Response(Readable.toWeb(createReadStream(audio,{start,end})) as ReadableStream,{status:range?206:200,
+    return new Response(body,{status:range?206:200,
       headers:{...headers,"Content-Type":"audio/wav","Content-Length":String(end-start+1),"Accept-Ranges":"bytes",
        "Content-Disposition":(download?"attachment":"inline")+'; filename="SIP-'+id+'.wav"',
        ...(range?{"Content-Range":"bytes "+start+"-"+end+"/"+size}:{})}});

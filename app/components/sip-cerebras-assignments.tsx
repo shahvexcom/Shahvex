@@ -13,6 +13,7 @@ const empty:Vault={agents:[],credentials:[],assignments:[]};
 const endpoint="/api/admin/groq-console/sip?view=cerebras-credentials";
 
 export function SipCerebrasAssignments(){
+  const [loading,setLoading]=useState(true);
   const [vault,setVault]=useState<Vault>(empty);
   const [agents,setAgents]=useState<string[]>([]);
   const [keys,setKeys]=useState<string[]>([]);
@@ -34,7 +35,8 @@ export function SipCerebrasAssignments(){
     const controller=new AbortController();
     void load(controller.signal)
       .then(data=>{if(!controller.signal.aborted)setVault(data);})
-      .catch(error=>{if(!controller.signal.aborted)setMessage(error.message);});
+      .catch(error=>{if(!controller.signal.aborted)setMessage(error.message);})
+      .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
     return()=>controller.abort();
   },[load]);
 
@@ -66,10 +68,12 @@ export function SipCerebrasAssignments(){
     (!create||(label.trim().length>=2&&secret.trim().length>=8));
 
   const filtered=vault.agents.filter(agent=>`${agent.name} ${agent.username}`.toLowerCase().includes(search.trim().toLowerCase()));
+  if(loading)return <p role="status" className={styles.loading}>Loading agents and Cerebras keys…</p>;
+  if(vault===empty)return <p role="alert">{message}</p>;
   return <form onSubmit={save} className={styles.form}>
     <div className={styles.columns}>
       <fieldset className={styles.panel}>
-        <legend>SIP agents</legend>
+        <legend>SIP agents · {vault.agents.length}</legend>
         <div className={styles.tools}>
           <input aria-label="Search SIP agents" placeholder="Search name or agent ID" value={search} onChange={event=>setSearch(event.target.value)}/>
           <button type="button" className="admin-outline" onClick={()=>setAgents(agents.length===vault.agents.length?[]:vault.agents.map(agent=>agent.id))}>
@@ -77,6 +81,7 @@ export function SipCerebrasAssignments(){
           </button>
         </div>
         <div className={styles.agents}>
+          {!filtered.length&&<p>No matching agents</p>}
           {filtered.map(agent=><div className={styles.agent} key={agent.id}>
             <label>
               <input type="checkbox" checked={agents.includes(agent.id)} onChange={()=>setAgents(toggle(agents,agent.id))}/>
@@ -103,7 +108,7 @@ export function SipCerebrasAssignments(){
     </div>
     <footer className={styles.footer}>
       <span>{agents.length} selected · {keys.length+Number(create)} of 10 keys</span>
-      <button className="admin-primary" disabled={!valid||busy}>{busy?"Saving…":"Save Cerebras assignments"}</button>
+      <button className="admin-primary" disabled={!valid||busy}>{busy?"Saving…":"Save assignments"}</button>
     </footer>
     {message&&<p role="status">{message}</p>}
   </form>;

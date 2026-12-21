@@ -290,7 +290,7 @@ assert request("INVITE", "9999") == 404
 if args.bind == "127.0.0.1":
     assert request("INVITE", destination, bind="127.0.0.2") >= 400
 assert request("INVITE", "9030" if args.office else "9031") >= 400
-campaign = ["X-VICIdial-Campaign-Id: FECPL", "X-VICIdial-Remote-Agent: 78601"] if args.office else []
+campaign = ["X-VICIdial-Campaign-Id: DIALER", "X-VICIdial-Remote-Agent: 78601"] if args.office else []
 if qaiser_profile:
     campaign = ["X-VICIdial-Campaign-Id: 204", f"X-VICIdial-Remote-Agent: {args.qaiser_remote}"]
     assert request("INVITE", destination, [campaign[0]]) >= 400
@@ -298,10 +298,10 @@ if qaiser_profile:
 if args.office:
     assert request("INVITE", destination) >= 400
     assert request("INVITE", destination, ["X-VICIdial-Campaign-Id: 204", "X-VICIdial-Remote-Agent: 78601"]) >= 400
-    assert request("INVITE", destination, ["X-VICIdial-Campaign-Id: FECPL"]) >= 400
+    assert request("INVITE", destination, ["X-VICIdial-Campaign-Id: DIALER"]) >= 400
     assert request("INVITE", destination, campaign) >= 400
-    assert request("INVITE", destination, ["X-VICIdial-Campaign-Id: FECPL", "X-VICIdial-Remote-Agent: 78602", "X-VICIdial-Lead-Id: 42"]) >= 400
-    assert request("INVITE", destination, ["X-VICIdial-Campaign-Id: FECPL", "X-VICIdial-Remote-Agent: 78621", "X-VICIdial-Lead-Id: 42"]) >= 400
+    assert request("INVITE", destination, ["X-VICIdial-Campaign-Id: DIALER", "X-VICIdial-Remote-Agent: 78602", "X-VICIdial-Lead-Id: 42"]) >= 400
+    assert request("INVITE", destination, ["X-VICIdial-Campaign-Id: DIALER", "X-VICIdial-Remote-Agent: 78621", "X-VICIdial-Lead-Id: 42"]) >= 400
 if args.native_test_lead is not None:
     campaign = [
         "X-VICIdial-Campaign-Id: 204",
@@ -327,7 +327,7 @@ if args.history:
             return (record.get("agentId") == qaiser_profile["id"] and record.get("campaignId") == "204"
                     and record["callId"].startswith(qaiser_profile["reservation"]))
         if args.office:
-            return record.get("campaignId") == "FECPL"
+            return record.get("campaignId") == "DIALER"
         return record.get("agentId") in ("qaiser-sip-2026", "qaiser-sip-2030")
 
     for _ in range(50):

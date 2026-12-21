@@ -44,7 +44,7 @@ test('busy once, abuse, DNC, terminal state and unavailable transfer',()=>{
 });
 test('independent voice and matching recognitions required for quiet words',async()=>{
  const check=(text,second,score=1)=>recover({heard:{text,confidence:.001},pcm:Buffer.alloc(4000),metrics:{dbfs:-30,voicedMs:200,durationMs:550},signal:new AbortController().signal,report(){},retry:async()=>({text:second,confidence:.002})},()=>async()=>score);
- for(const t of ['Hello','Yes','No','Okay']){
+ for(const t of ['Hello','Yes','No','Okay','How about you?','What about yourself?','How are you doing today?']){
    assert.equal(await check(t,t),true);
    assert.equal(await check(t,t,0),false);
    assert.equal(await check(t,'maybe'),false);
@@ -52,12 +52,12 @@ test('independent voice and matching recognitions required for quiet words',asyn
  assert.equal(await check('transfer me','transfer me'),false);
 });
 test('only the matching native INCALL leg can submit once, even after timeout',async()=>{
- const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://nsbpo.srws.cc',extension:'9040',externalExtension:'99370'};
+ const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://shahvex.srws.cc',extension:'9040',externalExtension:'99370'};
  const group='Closerinbound';
  for(const status of ['QUEUE','INCALL','timeout']){
  let count=0;
  const call={agent:{connectionId:scope.connection,campaignId:'BOTS',remoteAgent:'78601'},compiled:{officeBots:true,transferGroup:'Closerinbound'},metadata:{remote:'78601',leadId:'8',nativeCallId:'ABC'},history:{actions:[{action:'transfer',turnId:'t',consent:true}]},handoffTurn:'t'};
- const a=actions({query:async()=>({rows:[{transfer_in_group:group}]})},scope,async()=>({api:async f=>{
+ const a=actions({query:async()=>({rows:[{transfer_in_group:group}]})},scope,async()=>({view:async()=>"ADMINISTRATION: In-Groups<tr><td>"+group+"</td><td>Team</td><td>1</td><td></td><td>Y</td></tr>",api:async f=>{
  if(f.function==='logged_in_agents')return 'user|campaign_id|session_id|lead_id|callerid|status\n78601|BOTS|99370|8|ABC|'+(status==='QUEUE'?status:'INCALL');
  assert.equal(f.ingroup_choices,group);count++;if(status==='timeout')throw Error();return 'SUCCESS: ra_call_control test';
  }}));
@@ -75,7 +75,7 @@ test('consent requires completed offer and explicit agreement, and a failed requ
  assert.equal(decide(s,'yes').action,'ignore');
 });
 test('DNC action requires the exact Office identity and records the verified phone',async()=>{
- const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://nsbpo.srws.cc',extension:'9040',externalExtension:'99370'};
+ const scope={connection:require('../qaiser-gateway/office/inventory.json').connection,origin:'https://shahvex.srws.cc',extension:'9040',externalExtension:'99370'};
  let saved;
  const a=actions({query:async(sql,fields)=>{assert.match(sql,/INSERT INTO do_not_call/);saved=fields}},scope);
  const call={compiled:{officeBots:true},agent:{connectionId:scope.connection,campaignId:'BOTS',remoteAgent:'78601'},metadata:{nativeCallId:'abc',leadId:'8',remote:'78602',phoneNumber:'2025550102'}};
@@ -121,7 +121,7 @@ test('the Office model selects only an FAQ id and receives the complete script',
  const s=b.state({},script),r=b.faqRequest(script,'what costs?',new AbortController().signal,'fixture');
  assert.equal(r.messages[0].content,script);assert.equal(r.officeBots,true);
  assert.equal(s.script.byId.get(44),'Costs depend on your plan.');
- assert.equal(b.speed,1.00);
+ assert.equal(b.speed,process.env.SHAHVEX_OFFICE_LAUREN_SPEED==='0.90'?0.90:1.00);
  assert.equal(decide(s,'What does it cost?').speech,'Costs depend on your plan. How are you?');
 });
 test('Office short recovery still needs two consistent decodes and VAD',async()=>{
@@ -155,10 +155,10 @@ test('low confidence stop requires independent voice and exact matching, not a n
   assert.equal(await recover({...sample,retry:async()=>({text:second,confidence:.04})},()=>async()=>1),second===text);
  }
 });
-test('reciprocal opening returns thanks and the next scripted question together',()=>{
+test('reciprocal opening uses only scripted dialogue',()=>{
  for(const phrase of ["I'm good, how about you?","I'm fine, how are you?","Good, and yourself?","Uh, I'm good and how about you?"]){
   const {s,last}=run('','hello',phrase);
-  assert.equal(last.speech,"I'm doing great, thanks for asking! Do you get a rebate?");
+  assert.equal(last.speech,"Do you get a rebate?");
   assert.equal(s.answers.intro,phrase);
   assert.equal(s.asked.rebate,1);
  }
@@ -191,7 +191,7 @@ test('BOTS goes directly from completed qualifications to one scripted handoff',
   const {s,step}=botsAge();
   const result=step(answer);
   assert.equal(result.action,'transfer',answer);
-  assert.equal(result.speech,"I'm going to connect your call with our product specialist.");
+  assert.equal(result.speech,"Let me connect you.");
   assert.equal(s.scriptQualified,true);
   assert.equal(s.answers.age,'yes');
   assert.equal(s.asked.age,1);
@@ -221,12 +221,25 @@ test('BOTS repeats age only on explicit request and respects refusal and hangup'
   assert.ok(!call.s.scriptQualified);
  }
 });
-test('BOTS omits Beautiful only on age playback including a requested repeat',()=>{
+test('BOTS preserves the full scripted wording including a requested repeat',()=>{
  const saved=source.replace('Are you between','Beautiful. And may I ask, are you between');
  const s=state({},saved,{campaign:'BOTS'});
  const step=text=>decide(s,text,{available:true});
  step('');step('hello');step('fine');
- for(const t of ['no','repeat that'])assert.equal(step(t).speech,'And may I ask, are you between 50 and 80?');
+ for(const t of ['no','repeat that'])assert.equal(step(t).speech,'Beautiful. And may I ask, are you between 50 and 80?');
  assert.match(s.script.age,/^Beautiful/);
  assert.equal(step('yes').action,'transfer');
+});
+test('recorded length age reply needs verified speech and consistent affirmative readings',async()=>{
+ const sample={question:'And may I ask, are you between the ages of 45 and 83?',heard:{text:'Yeah.',confidence:6.18e-7},metrics:{dbfs:-21.3,voicedMs:1520,durationMs:2060},pcm:Buffer.alloc(32000),signal:new AbortController().signal,report(){},retry:async()=>({text:'Ya.',confidence:.003})};
+ for(const word of ['Yeah.','Ya.']){
+  assert.equal(await recover({...sample,heard:{...sample.heard,text:word}},()=>async()=>1),true);
+  const {s,step}=botsAge();
+  assert.equal(step(word).action,'transfer');
+  assert.equal(s.qualifications.age,'PASS');
+  assert.equal(step(word).action,'ignore');
+ }
+ for(const changes of [{question:undefined},{question:'Can I connect you?'},{metrics:{...sample.metrics,voicedMs:2400}},{heard:{text:'No.',confidence:.01}},{retry:async()=>({text:'No',confidence:.2})},{retry:async()=>({text:'Yeah?',confidence:.1})}])
+  assert.equal(await recover({...sample,...changes},()=>async()=>1),false);
+ assert.equal(await recover(sample,()=>async()=>0),false);
 });

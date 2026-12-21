@@ -8,7 +8,7 @@ function rows(html){
       c[1].replace(/<[^>]+>|&nbsp;/gi,' ').replace(/\s+/g,' ').trim()));
 }
 
-// XFER on the BOTS row is allocation to the remote agent, not group arrival.
+// XFER on the outbound row indicates remote agent allocation. Group arrival requires separate evidence.
 function evidence(html,metadata,campaign,group,acceptedAt){
   const records=rows(html).filter(r=>r.length<48 && r.includes(metadata.leadId) &&
     r.some(x=>/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(x)));
@@ -45,7 +45,7 @@ async function verify(api,call,group,report){
         api.api({function:'callid_info',call_id:m.nativeCallId,stage:'pipe',header:'YES',detail:'YES'}).catch(()=>'')
       ]);
       const row=nativeRow(info);
-      const accepted=call.history.nativeActions?.find(x=>x.phase==='accepted'&&x.group===group);
+      const accepted=call.history.nativeActions?.find(x=>['accepted','ambiguous','response_lost'].includes(x.phase)&&x.group===group);
       const result=evidence(html,m,campaign,group,accepted?.at);
       const [head,...lines]=agents.trim().split(/\r?\n/);
       const keys=head.toLowerCase().split('|').map(k=>k.trim());
@@ -68,7 +68,7 @@ async function verify(api,call,group,report){
 }
 function reconcile(history,html){
   const events=history.nativeActions||[];
-  const accepted=events.find(x=>x.phase==='accepted'&&x.stage==='INGROUPTRANSFER');
+  const accepted=events.find(x=>['accepted','ambiguous','response_lost'].includes(x.phase)&&x.stage==='INGROUPTRANSFER');
   if(history.connection!=='office-sip'||history.endReason!=='transfer_unconfirmed'||!accepted)return false;
   const result=evidence(html,history.metadata,history.campaignId,accepted.group,accepted.at);
   if(!result.arrived||!result.uniqueId||!events.some(x=>x.phase==='readback'&&x.agentReleased&&

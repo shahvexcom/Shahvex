@@ -18,7 +18,7 @@ const { qaiserConnection } = require('../qaiser-gateway/sip-pools.cjs');
 const office = require('../qaiser-gateway/office/inventory.json');
 
 const core = 'Goal: Synthetic fixture\nTask: Answer\nBehaviour: Listen\nPitch: On connection, say only “Welcome to Office.”\nDisclosure: Voice test\nStrict agent instructions: Honor opt-outs.\nFAQs: None\nRestrictions: No transfers';
-const route = {connection:office.connection,campaign:'FECPL',extension:'9040',integration:'sip-groq'};
+const route = {connection:office.connection,campaign:office.campaign,extension:'9040',integration:'sip-groq'};
 const configFor = (agent, enabled) => ({...route,reservation:agent.reservation,remote:agent.remote,enabled,
   budget:{mandatoryBytes:16000,referenceBytes:10000},
   session:{name:agent.name,first:'ai',voice:'lauren',laurenSpeed:1.10,goal:'',task:'',instructions:'',knowledge:'',style:''},
@@ -106,7 +106,7 @@ test('Office native SIP validates routing, plays the pinned opening, sends BYE o
   const cfgFile=path.join(runtime,'agents.json');
   const config={connection:'office-sip',capacity:1,agents:[]};
   const backend=createBackend({config,key,dashboardKey,runtime,configFile:cfgFile,callingAdapter:adapter,
-    verifiedInboundRoute:{connection:office.connection,extension:'9040',campaigns:['FECPL']}});
+    verifiedInboundRoute:{connection:office.connection,extension:'9040',campaigns:[office.campaign]}});
   let asterisk;
   try {
     const ports=await backend.start(0,0);

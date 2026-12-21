@@ -13,11 +13,12 @@ const qaiserRoster = require('./qaiser-204-roster.json');
 const { nativeId } = require('./qaiser-native-identity.cjs');
 
 function createBackend({ config, key, runtime, configFile, dashboardKey, callingAdapter, verifiedInboundRoute, pilotAdmission, loadUnifiedCampaign, loadAssignments, loadGroqKey, loadCerebrasKey, isLegacyBindingReady, resolveNativeRemote, nativeHandoff, officeCerebras = false, officeDiagnosticPreAnswer = false }) {
-  // Reservation slots are profile mappings, independent of the Office session limit.
-  if (config.connection === "office-sip" && Number.isInteger(config.capacity) && config.capacity > 10) config = { ...config, capacity: 10 };
-  const { capacity, agents } = config;
+  const currentLimit=config.liveCapacity ? require('../gateway/sip-capacity.cjs').savedCapacity : ()=>config.capacity;
+  const capacity=config.liveCapacity?300:config.capacity;
+  const {agents}=config;
   const expanded=config.expandedReservations===true;
-  const pool = sipPool(config.connection,expanded);
+  const basePool = sipPool(config.connection,expanded);
+  const pool=config.sharedVault&&config.connection==="office-sip"?{...basePool,destination:verifiedInboundRoute?.extension}:basePool;
   const office = config.connection === 'office-sip';
   const shared=config.sharedVault===true;
   if(config.connection==="diagnostic-sip" && (!shared || !pilotAdmission || capacity!==1 || !callingAdapter)) throw Error("Diagnostic intake requires a single-use permit validator.");
@@ -56,7 +57,7 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
       return {...row,enabled:0,campaign:null};
     return {...row,campaign:route.external_campaign_id};
   }
-  if (!pool || key.length !== 32 || !Number.isInteger(capacity) || capacity < 1 || capacity > pool.slots ||
+  if (!pool || key.length !== 32 || !Number.isInteger(capacity) || capacity < 1 || capacity > (config.liveCapacity?300:pool.slots) ||
       !Array.isArray(agents) || agents.length !== (office || shared ? 0 : expandedManifest ? pool.slots : pool.legacySlots??pool.slots) ||
       (office && !callingAdapter) || (callingAdapter && (!shared && inbound?.connection !== (office ? officeInventory.connection : qaiserConnection) ||
         inbound.extension !== pool.destination || (!dynamic && (office
@@ -96,7 +97,7 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
       ? { ...agent, enabled: reservations.has(agent.destination) ||
         (Date.now() < nativeUntil && nativePresence?.has(agent.remoteAgent) === true) }
       : agent);
-    if (dynamic) return callingAdapter.transportCandidates(inbound.connection,pool.destination)
+    if (dynamic) return (callingAdapter.allCandidates?.()??callingAdapter.transportCandidates(inbound.connection,pool.destination))
       .filter(row=>eligibleReservation(pool,row,true))
       .map(row=>registeredAgent(effectiveRow(row),JSON.parse(row.config)));
     const campaigns = office ? inbound.campaigns : [activeRoutingCampaign];
@@ -110,7 +111,7 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
     return { ...legacy, id: row.id, destination: row.reservation, remoteAgent: row.remote, connectionId:row.connection,
       provider: officeCerebras || shared ? 'Cerebras' : undefined,
       enabled: Boolean(row.enabled) && (!cerebrasPilot || row.remote==='78601') && (dynamic || (office ? !officePilot || row.remote === '78601' : row.reservation === '9030')), campaignId: row.campaign,
-      session: { name: row.id, voice: 'lauren', laurenSpeed: 1.10, ...settings.session, ...(office && {voice:'lauren',laurenSpeed:require('./office/bots.cjs').speed}) },
+      session: { name: row.id, voice: 'lauren', laurenSpeed: 1.10, ...settings.session, ...(office && {laurenSpeed:require('./office/bots.cjs').speed}) },
       scriptMode: settings.override === undefined ? 'inherited' : 'override',
       media: { ...((office || shared) && { adaptiveSpeech: true, minimumConfidence: 0.15,
         playbackGainDb: 3, initialSpeechSeconds: 22 }), ...legacy?.media, ...settings.media, ...(officeCerebras && {playbackGainDb:3}) },
@@ -231,6 +232,9 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(body));
     };
+    if(req.method==='GET'&&req.url==='/capacity'){
+      try{return respond(200,{limit:currentLimit(),active:sessions.size})}catch{return respond(503)}
+    }
     if (req.method === 'GET' && req.url === '/status') {
       try { await refreshAssignments(); } catch { return respond(503); }
       if (config.connection==='diagnostic-sip' && callingAdapter.nativeStatus) {
@@ -242,7 +246,7 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
       }
       return respond(200, Object.fromEntries(registeredProfiles().map(agent => {
         const state = status(agent);
-        return [agent.destination, state === 'ERROR' || (state === 'READY' && sessions.size >= capacity)
+        return [agent.destination, state === 'ERROR' || (state === 'READY' && sessions.size >= currentLimit())
           ? 'UNAVAILABLE' : state];
       })));
     }
@@ -273,6 +277,10 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
         dashboardNonces.set(data.nonce, now + 31000);
         await refreshAssignments();
         const result = await dashboard(data, res);
+        if(result?.body && data.action==='status' && shared && office){
+          result.body.healthy=healthy&&!stopping&&Date.now()<healthyUntil;
+          result.body.intakeEnabled=process.env.SHAHVEX_SIP_ALLOW_INTAKE==='1';
+        }
         if (result) respond(result.status ?? 200, result.body);
         return;
       }
@@ -294,28 +302,25 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
         if(typeof data.remote==='string' && /^[a-zA-Z0-9_-]{2,20}$/.test(data.remote))metadata.remote=data.remote;
       }
       stage='route';
-      if (data.destination !== pool.destination) return respond(404);
+      const bindingScope=callingAdapter?.binding?await callingAdapter.binding(data.destination):inbound;
+      if (callingAdapter?.binding?!bindingScope:data.destination!==pool.destination)return respond(404);
       const campaign = office || dynamic ? data.campaign : activeRoutingCampaign;
-      const officeLookup = officeDiagnosticPreAnswer && campaign === 'BOTS' &&
-        metadata.leadId === '8' && metadata.listId === '55002' && data.remote === '';
+      const officeLookup = office && shared && data.remote === '' && metadata.nativeCallId &&
+        metadata.leadId && metadata.listId && metadata.phoneNumber;
+      if(office && shared && (!metadata.nativeCallId||!metadata.leadId||!metadata.listId||!metadata.phoneNumber))return respond(403);
       if (dynamic ? typeof campaign !== 'string' || !/^[A-Za-z0-9_-]{2,80}$/.test(campaign) ||
           (!officeLookup && (typeof data.remote !== 'string' || !/^[a-zA-Z0-9_-]{2,20}$/.test(data.remote))) : office ? typeof campaign !== 'string' || !inbound.campaigns.includes(campaign) :
           Boolean(data.campaign && data.campaign !== campaign)) return respond(403);
       if (office && (!metadata.leadId || (!dynamic && (typeof data.remote !== 'string' || !/^786(?:0[1-9]|10)$/.test(data.remote))))) return respond(403);
-      if (officeDiagnosticPreAnswer && campaign === 'BOTS' &&
-          !pilotAdmission({metadata,remote:data.remote || '78601',campaign})) {
-        stage='permit';
-        return respond(403);
-      }
       stage='health';
       if (stopping || !healthy || now >= healthyUntil) return respond(503);
       stage='capacity_or_replay';
       const dialog = createHash('sha256').update(resolveNativeRemote && metadata.nativeCallId
-        ? `native:${campaign}:${metadata.nativeCallId}` : data.dialog).digest('hex');
+        ? `native:${bindingScope?.connection}:${metadata.nativeCallId}` : data.dialog).digest('hex');
       for (const [id, expires] of dialogs) if (expires <= now) dialogs.delete(id);
       if (dialogs.has(dialog)) return respond(409);
-      if (sessions.size >= capacity || dialogs.size >= 4096) return respond(503);
-      let resolved, binding;
+      if (sessions.size >= currentLimit() || dialogs.size >= 4096) return respond(503);
+      let resolved, binding, credentialRead;
       // Claim the dialog before any publication or vault read can yield.
       if (dialogs.has(dialog)) return respond(409);
       dialogs.set(dialog, Infinity);
@@ -323,13 +328,13 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
       try {
         stage='identity';
         const preAnswer = data.preAnswer === true &&
-          (trace || (officeDiagnosticPreAnswer && campaign === 'BOTS'));
+          (trace || (office && shared));
         if (office && data.preAnswer === true && !preAnswer) return respond(403);
-        if (officeDiagnosticPreAnswer && campaign === 'BOTS' && !preAnswer) res.setTimeout(11000);
+        if (office && shared && !preAnswer) res.setTimeout(11000);
         let remote = data.remote;
         if(shared && (!metadata.nativeCallId || (!metadata.remote && !officeLookup) || !metadata.leadId))return respond(403);
         if ((expandedManifest || shared) && resolveNativeRemote) {
-          try { remote = await resolveNativeRemote({ metadata, campaign:data.campaign, preAnswer }); }
+          try { remote = await resolveNativeRemote({ metadata, campaign:data.campaign, binding:bindingScope, preAnswer }); }
           catch { return respond(503); }
           if (!remote || (data.remote && data.remote !== remote)) return respond(403);
           metadata.remote = remote;
@@ -349,7 +354,7 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
         }
         if (callingAdapter) {
           stage='assignment';
-          const route = { connection: inbound.connection, extension: pool.destination, campaign };
+          const route = { connection: bindingScope.connection, extension: data.destination, campaign };
           await refreshAssignments();
           const candidates=dynamic ? callingAdapter.transportCandidates(route.connection,route.extension).map(effectiveRow)
             .filter(row=>row.campaign===campaign && row.remote===remote) : callingAdapter.candidates(route);
@@ -358,6 +363,12 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
                 (!office && row.reservation !== '9030'))) || !eligibleReservation(pool, row, dynamic) || reservations.has(row.reservation)) continue;
             try {
               stage='reservation';
+              // Exact native identity is already confirmed. Overlap the scoped
+              // credential read with the lease transaction, never across calls.
+              credentialRead=office&&shared&&loadCerebrasKey
+                ? Promise.resolve().then(()=>loadCerebrasKey({agentId:row.id,connection:row.connection,campaign:row.campaign}))
+                  .then(key=>({key}),error=>({error}))
+                : undefined;
               binding = await callingAdapter.admit({ ...route, id: row.id, reservation: row.reservation,
                 remote: row.remote, dialog, ...(shared && {nativeCallId:metadata.nativeCallId}) });
               if (!binding) continue;
@@ -373,7 +384,7 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
               binding=undefined;
             }
           }
-          if (!resolved || stopping || sessions.size>=capacity) {
+          if (!resolved || stopping || sessions.size>=currentLimit()) {
             binding?.release();
             return respond(503);
           }
@@ -395,7 +406,7 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
             resolved=eligible.map(entry => campaignScripts.resolve({...entry,connectionId:qaiserConnection}, activeRoutingCampaign)).find(Boolean);
           }
         }
-        if (!resolved || stopping || sessions.size >= capacity || reservations.has(resolved.agent.destination)) {
+        if (!resolved || stopping || sessions.size >= currentLimit() || reservations.has(resolved.agent.destination)) {
           binding?.release();
           return respond(503);
         }
@@ -410,13 +421,17 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
           try{
             if (expandedManifest && await isLegacyBindingReady?.(agent.id, agent.remoteAgent)) return respond(503);
             const scope={agentId:agent.id,connection:agent.connectionId,campaign:agent.campaignId};
-            if(loadCerebrasKey)cerebrasKey=await loadCerebrasKey(scope);
+            if(credentialRead){
+              const result=await credentialRead;
+              if(!result.key)throw Error('Office credential unavailable');
+              cerebrasKey=result.key;
+            }else if(loadCerebrasKey)cerebrasKey=await loadCerebrasKey(scope);
             else groqKey=await loadGroqKey(scope);
           }catch{
             binding?.release();
             return respond(503);
           }
-          if(stopping||!healthy||Date.now()>=healthyUntil||res.destroyed||sessions.size>=capacity||reservations.has(agent.destination)||
+          if(stopping||!healthy||Date.now()>=healthyUntil||res.destroyed||sessions.size>=currentLimit()||reservations.has(agent.destination)||
              (expandedManifest && (!readyProfiles.has(agent.id) || (!syncNative && !assignments.get(agent.destination)?.enabled)))){
             binding?.release();
             return respond(503);

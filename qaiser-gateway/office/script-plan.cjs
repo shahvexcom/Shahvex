@@ -18,8 +18,9 @@ function compile(source,scope=''){
  const revision=createHash('sha256').update(source).digest('hex');
  const key=JSON.stringify([scope,revision]);
  if(cache.has(key))return cache.get(key);
- const p={source,revision,steps:[],faq:new Map(),byId:new Map(),rules:new Map(),notes:[],waits:[15,6,5]};
+ const p={source,revision,steps:[],faq:new Map(),byId:new Map(),questions:new Map(),rules:new Map(),notes:[],waits:[15,6,5]};
  p.requireQualifiedRequest=/\b(?:only transfer (?:after|if)|transfer only (?:after|if)|do not transfer until|never transfer (?:before|unless)|require qualification before (?:a )?transfer)\b/i.test(source);
+ p.resumeQuestion=/\b(?:include|repeat|resume|return to) (?:the )?(?:next )?(?:pending|unanswered|current) (?:pitch )?question\b/i.test(source);
  const prose=require('./prose.cjs').prose;
  const hasDialogue=/^if you say\b/im.test(source);
  const hasFaq=/^(?:FAQS?|Q(?:uestion)?\s*\d*\s*:|\d+[.)])/im.test(source);
@@ -27,6 +28,7 @@ function compile(source,scope=''){
    if(/^(?:if you say|\d+[.)]|[QqAa]:|[“"])/i.test(raw))return [raw];
    if(/^(?:opening|start|greeting|introduction|transfer|closing|qualification|question|on greeting|ask|step)\s*:/i.test(raw))return [raw];
    if((hasDialogue||hasFaq)&&/^(?:what|which|is|do|can|would|are|when|where|how|have|will)\b/i.test(raw))return [raw];
+   if(/^(?:silence|follow[- ]?up|fallback|if .*\b(?:silent|silence|no response)|after .*\bsilence)\b/i.test(raw))return [raw];
    const instructions=prose(raw);
    if(!instructions.length)return [raw];
    if(hasDialogue)return [raw,...instructions.filter(line=>line.startsWith('If caller says'))];
@@ -41,6 +43,13 @@ function compile(source,scope=''){
      range:range&&[Number(range[1]),Number(range[2])]});
  }
  let section='',pending='',index=0;
+ function addFaq(id,question,answer){
+   // Model-selected replies are informational only.
+   if(!answer||/\b(?:transfer|connect you|human|real person|guarantee|hang up|social security|password|i am not an ai)\b|\$\d|\d\$/i.test(answer))return;
+   p.faq.set(norm(question),answer);
+   p.byId.set(id,answer);
+   p.questions.set(id,question);
+ }
  for(let i=0;i<lines.length;i++){
    const raw=lines[i];
    const line=raw.replace(/^(?:note|mandatory|instruction|important|special handling|transfer rules|hangup rules)\s*:\s*/i,'');
@@ -50,10 +59,27 @@ function compile(source,scope=''){
    }
    const time=/^silence(?: timers)?\s*:\s*(\d+)\s*[/,]\s*(\d+)\s*[/,]\s*(\d+)$/i.exec(line);
    if(time&&time.slice(1).every(x=>+x>0&&+x<=600)){p.waits=time.slice(1).map(Number);continue;}
+   const follow=/^(?:silence|follow[- ]?up)\s*(1|2|3|closing)\s*:\s*(.+)$/i.exec(line);
+   if(follow){
+     const timed=/^(?:after\s+)?(\d+)\s*(?:seconds?|s)\s*[:, -]+\s*(.+)$/i.exec(follow[2]);
+     const n=Number(follow[1])||3;
+     if(timed&&+timed[1]>0&&+timed[1]<=600)p.waits[n-1]=+timed[1];
+     const instruction=timed?.[2]||follow[2];
+     p[n===3?'timeout':'check'+n]=/^(?:(?:stay|remain) silent|say nothing|wait|hang up|disconnect|end the call)[.!]?$/i.test(instruction)?'':literal(instruction);
+     continue;
+   }
+   if(/\b(?:silence|silent|no response|does not respond)\b/i.test(line)&&quotes(line).length&&/\b(?:say|ask|follow up)\b/i.test(line)){
+     const n=/\b(?:hang up|end the call|disconnect)\b/i.test(line)?3:p.check1?2:1;
+     const seconds=line.match(/\b(\d+)\s*seconds?\b/i)?.[1];
+     if(+seconds>0&&+seconds<=600)p.waits[n-1]=+seconds;
+     p[n===3?'timeout':'check'+n]=quotes(line).at(-1);continue;
+   }
    const rule=/^(?:if|when|on)\s+(?:the )?(?:caller|customer)\s+(?:says|asks|replies)\s*["“]([^"”]+)["”].*?\b(?:say|reply|respond|answer)\b[^"“]*["“]([^"”]+)["”]/i.exec(line);
    if(rule){
      if(/^(hello|hi|hey)$/.test(norm(rule[1]))&&!p.intro){
        p.intro=rule[2];step('intro',p.intro);
+     }else if(/\basks\b/i.test(line)||rule[1].endsWith('?')){
+       addFaq(++index,rule[1],rule[2]);
      }else p.rules.set(norm(rule[1]),rule[2]);
      continue;
    }
@@ -86,12 +112,10 @@ function compile(source,scope=''){
    const faq=/^(?:Q(?:uestion)?\s*\d*\s*:|(\d+)[.)])\s*(.+)$/i.exec(line);
    if(faq&&lines[i+1]&&/^(?:["“]|A(?:nswer)?\s*:)/i.test(lines[i+1])){
      const a=literal(lines[++i].replace(/^A(?:nswer)?\s*:\s*/i,''));
-     const id=Number(faq[1])||++index;
+     const requested=Number(faq[1]||line.match(/^Q(?:uestion)?\s*(\d+)/i)?.[1]);
+     const id=requested&&!p.byId.has(requested)?requested:++index;
      index=Math.max(index,id);
-     // Only grounded informational replies can be selected by the model.
-     if(!/\b(?:transfer|connect you|human|real person|guarantee|hang up|social security|password|i am not an ai)\b|\$\d|\d\$/i.test(a)){
-       p.faq.set(norm(faq[2]),a);p.byId.set(id,a);
-     }
+     addFaq(id,faq[2],a);
      continue;
    }
    const q=/^(?:(ordinary|qualifying|qualification|required|screening)\s+)?(?:question|ask|step|qualifier|qualification)\s*([\w-]*)\s*(?:\[(yes|no|any|[^\]]+)\])?\s*:\s*(.+)$/i.exec(line);
@@ -123,6 +147,7 @@ function compile(source,scope=''){
      step('step'+(p.steps.length+1),literal(line.replace(/^(?:\d+[.)]|[-•])\s+/,'')),section==='qualification');
    if(/^(?:transfer|hangup|fallback)$/.test(section)&&/^["“]/.test(line))p[section==='hangup'?'close':section]??=literal(line);
  }
+ require('./section-dialogue.cjs').sectionDialogue(p,step,addFaq);
  if(!p.start&&!p.steps.length){
    // Unlabelled dialogue is executable only when it is explicitly spoken.
    for(const line of lines){

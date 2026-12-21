@@ -22,17 +22,18 @@ test('SIP rejects mismatched native identities before taking a lease',async()=>{
 });
 test('scoped roster distinguishes native presence, leases, empty results and disabled profiles',async()=>{
  const ts=require('typescript'),fs=require('fs'),out={};
- const deps={'./credential-crypto':{decryptCredential:x=>x},
+ const deps={'../qaiser-gateway/office/availability.cjs':{...require('../qaiser-gateway/office/availability.cjs'),usableKey:Boolean},'./credential-crypto':{decryptCredential:x=>x},
    './campaign-config':{parseVicidialTable:JSON.parse},
    './vicidial':{vicidialRequest:async server=>JSON.stringify([
-     {user:'42',campaign_id:'example',status:server==='one'?'READY':'INCALL'}])}};
+     {user:'42',campaign_id:'example',active:'Y',session_id:'7000',status:server==='one'?'READY':'INCALL'}])}};
  new Function('exports','require',ts.transpileModule(fs.readFileSync('lib/sip-roster.ts','utf8'),
    {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(out,k=>deps[k]);
- const row={eligible:true,keyed:true,remote:'42',campaign:'example',connection:'one',server_url:'one'};
+ const row={eligible:true,active:true,credentials:true,connected:true,approved:true,configured:true,assigned:true,
+   native_campaign:'example',mapped:true,external_extension:'7000',verified_at:'verified',intake_state:'RUNNING',campaign_enabled:true,script:'Hello',remote:'42',campaign:'example',connection:'one',server_url:'one'};
  const rows=[row,{...row,connection:'two',server_url:'two'},{...row,remote:'43'},
-   {...row,keyed:false},{...row,eligible:false,call_id:'active'}];
+   {...row,configured:false},{...row,credentials:false},{...row,active:false},{...row,eligible:false,call_id:'active'}];
  const result=await out.sipRoster({query:async()=>({rows})},'test');
- assert.deepEqual(result.map(x=>x.state),['READY','BUSY','OFFLINE','DISABLED','BUSY']);
+ assert.deepEqual(result.map(x=>x.state),['READY','BUSY','NOT_READY','DISABLED','NOT_READY','PENDING','BUSY']);
 });
 test('native readback rejects duplicate, missing, inactive or cross-campaign legs',()=>{
  const {resolveLive}=require('../qaiser-gateway/verified-worker.cjs');
