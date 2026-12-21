@@ -59,6 +59,7 @@ function sectionDialogue(plan,step,addFaq){
 
 // Match only a described branch. The model cannot supply speech or a transfer command.
 function branchRequest(progress,text,signal,owner){
+ if(progress.faqInterruptions&&(progress.script.faq.has(require("./script-plan.cjs").norm(text))||require("./faq-matching.cjs").direct(progress.script,text)))return;
  const q=progress.script.steps[progress.position];
  if(!q?.qualifying||!q.branches?.length||!text||text.includes('?')||progress.stage!==q.id)return;
  return {messages:[

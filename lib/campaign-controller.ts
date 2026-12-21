@@ -115,6 +115,19 @@ export async function postCampaigns(request:Request,portal:Portal){
  const dynamic=portal==='admin'&&process.env.SHAHVEX_SIP_DYNAMIC_ASSIGNMENTS==='1';
  const campaignHasSipRoutes=async(id:string)=>dynamic&&Boolean((await pool.query(
   'SELECT 1 FROM sip_verified_campaign_routes WHERE campaign_id=$1 AND revoked_at IS NULL LIMIT 1',[id])).rowCount);
+ if(value.action==='set-interruptions'){
+  if(portal!=='admin')return reply({error:'Administrator access required.'},403);
+  const parsed=z.object({action:z.literal('set-interruptions'),campaignId:uuid,enabled:z.boolean()}).strict().safeParse(value);
+  if(!parsed.success)return reply({error:'Invalid interruption setting.'},400);
+  const {campaignId,enabled}=parsed.data;
+  const result=await pool.query(`UPDATE campaign_definitions d
+   SET settings=jsonb_set(COALESCE(d.settings,'{}'::jsonb),'{interruptionsEnabled}',to_jsonb($3::boolean)),updated_at=NOW()
+   WHERE d.id=$1 AND d.owner_id=$2 AND d.deleted_at IS NULL
+   AND EXISTS (SELECT 1 FROM sip_connection_settings s WHERE s.connection_id=d.connection_id)
+   RETURNING id`,[campaignId,owner,enabled]);
+  if(!result.rowCount)return reply({error:'SIP campaign unavailable.'},404);
+  return reply({saved:true,message:`Interruption ${enabled?'on':'off'} for new calls.`});
+ }
  if(value.action==='delete-category'&&uuid.safeParse(value.id).success){
   const tx=await pool.connect();try{await tx.query('BEGIN');
    const owned=await tx.query('SELECT id FROM campaign_categories WHERE id=$1 AND owner_id=$2 FOR UPDATE',[value.id,owner]);if(!owned.rows.length){await tx.query('ROLLBACK');return reply({error:'Category not found'},404);}
@@ -211,7 +224,7 @@ export async function postCampaigns(request:Request,portal:Portal){
    const tx=await pool.connect();
    try{
     await tx.query('BEGIN');
-    const updated=await tx.query(`UPDATE campaign_definitions SET name=$1,category_id=$2,connection_id=$3,external_campaign_id=$4::varchar(80),enabled=$5,script=$6,settings=$7::jsonb,transfer_in_group=$8,script_extraction_hash=$11,validated_at=CASE WHEN connection_id=$3 AND external_campaign_id=$4::varchar(80) THEN validated_at ELSE NULL END,updated_at=NOW() WHERE id=$9 AND owner_id=$10 AND deleted_at IS NULL AND connection_id=$12 AND external_campaign_id=$13 AND script_extraction_hash=$14 RETURNING id`,[v.name,v.categoryId,v.connectionId,v.externalId,v.enabled,v.script,JSON.stringify(settings),v.transferInGroup,v.id,owner,extractionHash,previous.connection_id,previous.external_campaign_id,previous.script_extraction_hash]);
+    const updated=await tx.query(`UPDATE campaign_definitions SET name=$1,category_id=$2,connection_id=$3,external_campaign_id=$4::varchar(80),enabled=$5,script=$6,settings=($7::jsonb - 'interruptionsEnabled') || CASE WHEN settings ? 'interruptionsEnabled' THEN jsonb_build_object('interruptionsEnabled',settings->'interruptionsEnabled') ELSE '{}'::jsonb END,transfer_in_group=$8,script_extraction_hash=$11,validated_at=CASE WHEN connection_id=$3 AND external_campaign_id=$4::varchar(80) THEN validated_at ELSE NULL END,updated_at=NOW() WHERE id=$9 AND owner_id=$10 AND deleted_at IS NULL AND connection_id=$12 AND external_campaign_id=$13 AND script_extraction_hash=$14 RETURNING id`,[v.name,v.categoryId,v.connectionId,v.externalId,v.enabled,v.script,JSON.stringify(settings),v.transferInGroup,v.id,owner,extractionHash,previous.connection_id,previous.external_campaign_id,previous.script_extraction_hash]);
     if(!updated.rowCount){await tx.query('ROLLBACK');return reply({error:'Campaign changed while you were saving. Reopen it and try again.'},409);}
     if(previous.connection_id!==v.connectionId||previous.external_campaign_id!==v.externalId){
      await tx.query("UPDATE voip_agent_assignments SET connection_id=$1,campaign_id=$2,updated_at=NOW() WHERE agent_id IN (SELECT agent_id FROM campaign_agent_assignments WHERE campaign_id=$3) AND owner_id=$4",[v.connectionId,v.externalId,v.id,owner]);

@@ -187,6 +187,7 @@ function createCallAnswer({ spoolDir, env = process.env, overrides = {} }) {
       return {
         get ownsSilence() { return active && mode === 'live'; },
         get ownsVoicemail() { return active && mode === 'live'; },
+        get voicemailDisposition() { return active && mode === 'live' ? config.dispositions.VOICEMAIL : undefined; },
         connectedAt(value) { entry.answeredAt = new Date(value).toISOString(); send('connected', { at: performance.now() - Math.max(0, Date.now() - value) }); },
         playback() {
           if (!entry.masked) send('masked');

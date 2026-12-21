@@ -1,14 +1,14 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net'),crypto=require('node:crypto');
 const {createBridge,packet}=require('../deployment/vicidial-bridge/server.cjs');
 const wait=async predicate=>{const deadline=Date.now()+4000;while(!predicate()){if(Date.now()>deadline)throw Error('Timed out waiting for bridge');await new Promise(r=>setTimeout(r,10));}};
-test('native playback continues for yeah/um and only a recognized question cancels it',{timeout:10000},async()=>{
+for(const mode of [undefined,true,false])test('native playback handles filler and a customer question, interruption setting '+mode,{timeout:12000},async()=>{
  const folder=fs.mkdtempSync(path.join(os.tmpdir(),'shahvex-semantic-'));let socket,turns=0,interrupts=0,probes=0,bytes=0,kind='acknowledgment',text='Yeah.',confidence=0.9,lastText;
- const b=createBridge({siteUrl:'https://fixture.example/',connectionId:crypto.randomUUID(),secret:'isolated-semantic-secret-'.repeat(2),spoolDir:folder,testOnly:true,allowUnregisteredManualAudio:true,logger:()=>{},fetchImpl:async(_url,init)=>{
+ const b=createBridge({resolveMediaPolicy:()=>mode===undefined?undefined:{officeBots:true,faqInterruptions:mode},siteUrl:'https://fixture.example/',connectionId:crypto.randomUUID(),secret:'isolated-semantic-secret-'.repeat(2),spoolDir:folder,testOnly:true,allowUnregisteredManualAudio:true,logger:()=>{},fetchImpl:async(_url,init)=>{
   const v=JSON.parse(init.body);
   if(v.action==='connected')return Response.json({callId:crypto.randomUUID(),first:'ai'});
   if(v.action==='listen'){probes++;assert.ok(v.audio);return Response.json({text,kind,confidence});}
   if(v.action==='interrupt'){interrupts++;return Response.json({interrupted:true});}
-  if(v.action==='turn'){turns++;lastText=v.text;const pcm=Buffer.alloc(144000);for(let i=0;i<pcm.length;i+=2)pcm.writeInt16LE(i%4?1500:-1500,i);return new Response(JSON.stringify({type:'pcm',sampleRate:24000,data:pcm.toString('base64')})+'\n'+JSON.stringify({type:'done'})+'\n');}
+  if(v.action==='turn'){turns++;lastText=v.text;const pcm=Buffer.alloc(144000);for(let i=0;i<pcm.length;i+=2)pcm.writeInt16LE(i%4?1500:-1500,i);return new Response(JSON.stringify({type:'pcm',sampleRate:24000,data:pcm.toString('base64')})+'\n'+JSON.stringify({type:'done',turnId:v.eventId})+'\n');}
   return Response.json({saved:true});
  }});
  try{
@@ -19,6 +19,12 @@ test('native playback continues for yeah/um and only a recognized question cance
   kind='filler';text='Um.';before=bytes;speak();await wait(()=>probes===2);await new Promise(r=>setTimeout(r,60));assert.equal(interrupts,0);assert.equal(turns,1);assert.ok(bytes>before);
   kind='interrupt';text="So we're talking about.";confidence=0.3;before=bytes;speak();await wait(()=>probes===3);await new Promise(r=>setTimeout(r,60));assert.equal(interrupts,0);assert.equal(turns,1);assert.ok(bytes>before);
   kind='interrupt';text='Why are you calling?';confidence=0.9;speak();await wait(()=>probes===4);await new Promise(r=>setTimeout(r,60));assert.equal(interrupts,0);
-  speak(6000,40);await wait(()=>interrupts===1&&turns===2);assert.equal(lastText,'Why are you calling?');
+  speak(6000,40);
+  if(mode===false){
+    await new Promise(r=>setTimeout(r,250));
+    assert.equal(interrupts,0);assert.equal(turns,1);
+    await wait(()=>turns===2);
+    assert.equal(interrupts,0);
+  }else await wait(()=>interrupts===1&&turns===2);assert.equal(lastText,'Why are you calling?');
  }finally{socket?.destroy();b.close();await new Promise(r=>setTimeout(r,60));await b.flushEvents();fs.rmSync(folder,{recursive:true,force:true});}
 });

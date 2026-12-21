@@ -112,7 +112,7 @@ function adapter(db,scope,enabled,test){
    [scope.connection,enabled,scope.extension,!!scope.multi]);
   rows=result.rows.map(r=>({...r,id:r.agent_id,remote:r.remote_agent,extension:r.destination,
    connection:r.connection_id??scope.connection,campaign:r.external_campaign_id,enabled:test?test.allowed(r):!!r.eligible,
-   config:JSON.stringify({session:{name:r.name,voice:r.local_voice_id||'lauren',laurenSpeed:require('./office/bots.cjs').speed,replyProvider:'groq',
+   config:JSON.stringify({...(scope.multi && {recording:true}),session:{name:r.name,voice:r.local_voice_id||'lauren',laurenSpeed:require('./office/bots.cjs').speed,replyProvider:'groq',
      first:r.speaks_first==='customer'?'customer':'ai',goal:'',task:'',instructions:'',knowledge:'',style:r.conversation_style||''}})}));
   return rows;
  }

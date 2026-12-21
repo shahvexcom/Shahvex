@@ -65,6 +65,7 @@ export const campaignCallControls=z.object({
 export const campaignSettings=z.object({
  transferGroups:z.array(z.string().regex(/^[\w-]{2,20}$/)).max(20).optional(),
  callControls:campaignCallControls.optional(),
+ interruptionsEnabled:z.boolean().optional(),
  companyName:z.string().max(100).default(''),goal:z.string().max(4000).default(''),task:z.string().max(4000).default(''),
  instructions:z.string().max(12000).default(''),knowledge:z.string().max(12000).default(''),behavior:z.string().max(6000).default(''),
  qualificationQuestions:z.array(z.string().max(1000)).max(40).default([]),requiredLeadFields:z.array(z.string().min(1).max(60)).max(30).default([]),

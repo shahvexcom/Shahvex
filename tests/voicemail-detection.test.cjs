@@ -62,3 +62,19 @@ test('REC-001119 identifies a Spanish tone prompt across recognition endpoints',
  for(const text of ['Cuatro, cinco.', 'No está disponible.', 'Hello.', 'Yes.'])
   assert.equal(isVoicemailGreeting(text),false);
 });
+
+test('carrier silence retries and mailbox menus end the call even across STT chunks',()=>{
+ const retry="We didn't get your message either because you were not speaking or because of a bad connection.";
+ for(const text of [retry, retry+' To disconnect, press one. To record your message, press two.',
+  'To disconnect press 1. To record your message, press 2.',
+  'To re record the message, press three.', 'To record your message again, press five.',
+  'Press the star key to enter your own mailbox.',
+  'To log into your mailbox or to contact another mailbox, press Star.',
+  'After you have finished your message, just hang up.']){
+  assert.equal(isVoicemailGreeting(text),true,text);
+ }
+ assert.equal(isVoicemailGreeting('press two.', ['To record your message,']),true);
+ for(const text of ["We didn't get your message.",'Bad connection.', 'To disconnect, press one.',
+  'Can you record your message again?', 'I heard to record your message press two.'])
+  assert.equal(isVoicemailGreeting(text),false,text);
+});

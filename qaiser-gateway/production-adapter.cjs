@@ -397,6 +397,7 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
         diagnosticSilence: connectionId === "diagnostic-sip" || call.compiled?.officeDiagnostic === true,
         officeDiagnostic: call.compiled?.officeDiagnostic === true,
         officeBots:call.compiled?.officeBots===true,
+        faqInterruptions:call.compiled?.faqInterruptions===true,
         silenceWaits:call.compiled?.officeBots?require('./office/script-plan.cjs').compile(call.compiled.mandatory).waits:undefined,
         ...(call.compiled?.officeBots && {
           recognitionAudio:require('./office/listening.cjs').recognitionAudio,

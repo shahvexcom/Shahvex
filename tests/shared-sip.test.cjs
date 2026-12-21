@@ -44,3 +44,15 @@ test('native readback rejects duplicate, missing, inactive or cross-campaign leg
  for(const bad of [row+'\n'+row,row.replace('INCALL','READY'),row.replace('12345','45678'),row.replace('|A|','|B|'),row.replace('abc','def'),''])
   assert.equal(resolveLive(header+bad,scope,m,'A'),undefined);
 });
+
+test('live Office SIP assignments record across roster reloads without changing diagnostic settings',async()=>{
+ const {adapter}=require('../qaiser-gateway/verified-worker.cjs');
+ const db={query:async()=>({rows:['a','b'].map(agent_id=>({agent_id,eligible:true}))})};
+ for(const multi of [true,false]){
+  const worker=adapter(db,{multi},true);
+  for(let i=0;i<2;i++){
+   const rows=await worker.loadAssignments();
+   assert.deepEqual(rows.map(row=>JSON.parse(row.config).recording),multi?[true,true]:[undefined,undefined]);
+  }
+ }
+});

@@ -71,6 +71,7 @@ function unifiedCampaignReader(database, officeCerebras = false) {
     if(lastPublication?.revision===revision) return lastPublication;
     const compiled=compileApprovedCampaign(row.script,row.settings?.scriptSections, officeCerebras);
     if(officeCerebras){
+      compiled.faqInterruptions=row.settings?.interruptionsEnabled===true;
       compiled.transferGroup=row.transfer_in_group;
       if(row.settings?.transferGroups)compiled.transferGroups=Object.freeze([...row.settings.transferGroups]);
     }

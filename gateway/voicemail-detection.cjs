@@ -117,6 +117,14 @@ function isVoicemailGreeting(value, recent = []) {
       .replace(/\s+/g, " ")
       .trim();
   const prompt = clean(context);
+  // A carrier may retry after silence or play its mailbox menu in separate turns.
+  if (
+    /\bwe (?:didn't|did not) get your message (?:either )?because (?:you (?:were not|weren't) speaking|of a bad connection)\b/i.test(prompt) ||
+    /\bto (?:re[ -]?)?record (?:your|the) message(?: again)? press (?:\d|one|two|three|four|five|six|seven|eight|nine|zero)\b/i.test(prompt) ||
+    /\bpress (?:the )?(?:star|\*) (?:key )?to enter your own mailbox\b/i.test(prompt) ||
+    /\bto log (?:in ?to) your mailbox\b.{0,70}\bpress (?:star|pound)\b/i.test(prompt) ||
+    /\bafter you (?:have )?finished your message (?:just )?hang up\b/i.test(prompt)
+  ) return true;
   return (
     /^(?:(?:hi|hello)[,!. ]+)?(?:you(?:'ve| have) reached (?:the )?voice[ -]?mail(?: of| for)?|welcome to (?:the )?voice[ -]?mail)\b/i.test(text) ||
     answeringPrompt(clean(text)) ||

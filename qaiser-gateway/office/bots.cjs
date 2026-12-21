@@ -13,7 +13,7 @@ function state(session,source,context={}){
    const plan=compile(source,context.scope);
    // Keep the saved campaign and shared compiled plan immutable.
    const script=Boolean(context.campaign)&&plan.allowTransfer ? {...plan,scriptTransfer:true}:plan;
-   sessions.set(session,{script,botsCampaign:Boolean(context.campaign),revision:context.revision||script.revision,stage:'start',position:-1,
+   sessions.set(session,{script,faqInterruptions:context.faqInterruptions===true,botsCampaign:Boolean(context.campaign),revision:context.revision||script.revision,stage:'start',position:-1,
     asked:{},answers:{},qualifications:{},completed:[],actions:[],utterances:[],history:[],consent:undefined,
     prompts:{...require('./safeguards.json'),...context.prompts}});
  }
@@ -154,6 +154,10 @@ function decide(s,text='',{available=false,failed=false,offerPlayed=true,interru
  }
  if(!unclear&&t&&p.rules.has(t))return resume(p.rules.get(t));
  if(!unclear&&t&&p.faq.has(t))return resume(p.faq.get(t));
+ if(s.faqInterruptions&&!unclear&&t){
+   const match=require('./faq-matching.cjs').direct(p,text);
+   if(match)return resume(match);
+ }
  if(s.stage==='start'&&!t&&!unclear){
    s.stage='hello';
    if(p.waitForCaller||p.start)return say(p.start);

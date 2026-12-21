@@ -897,14 +897,16 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
         void interrupted.body?.cancel().catch(()=>{});
       }catch{logger('Voice cancellation callback unavailable; retrying caller turn through normal admission');}
     }
-    const interruptsWithQuestion = text => isCustomerQuestion(text) || customerRequestsHuman(text) ||
-      (c.mediaPolicy?.officeBots && require('../../qaiser-gateway/office/requested-handoff.cjs').requested(text)) ||
+    const interruptsForHandoff = text => customerRequestsHuman(text) ||
+      (c.mediaPolicy?.officeBots && require('../../qaiser-gateway/office/requested-handoff.cjs').requested(text));
+    const interruptsWithQuestion = text => isCustomerQuestion(text) || interruptsForHandoff(text) ||
       Boolean(c.introductionPlayback && ['hearing','clarification'].includes(qualificationRepair(text)));
+    const finishSpeaking=()=>c.mediaPolicy?.officeBots&&c.mediaPolicy.faqInterruptions===false;
     function probePriority(){
       if(c.handoffAnnouncement||c.endOfferTurn||!agentSpeaking()||c.recognizing||c.turnCarry)return;
       if(c.priorityProbe?.frames!==c.frames)c.priorityProbe={frames:c.frames,nextMs:speechConfig.priorityProbeMs};
       const probe=c.priorityProbe;
-      if(!c.mediaPolicy?.officeBots&&probe.pausedEpoch===undefined&&c.speechOverlap&&c.voiceFrames>=bargeInVoicedMs){
+      if((!c.mediaPolicy?.officeBots||c.mediaPolicy.faqInterruptions)&&probe.pausedEpoch===undefined&&c.speechOverlap&&c.voiceFrames>=bargeInVoicedMs){
         probe.pausedEpoch=c.epoch;
         c.priorityPauseEpoch=c.epoch;
       }
@@ -918,7 +920,7 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
         if(error){logSpeech(error,metrics,false,{stage:'priority_probe'});return;}
         const decision=speechDecision(heard,metrics,speechConfig,true);
         const detail={confidence:heard.confidence??null,words:decision.words,stage:'priority_probe'};
-        if(matchesPlayback(heard.text))return;
+        if(matchesPlayback(heard.text)||finishSpeaking()&&!decision.priority)return;
         if(!decision.trusted||!decision.priority&&!interruptsWithQuestion(heard.text)){
           logSpeech(decision.accepted?'awaiting_endpoint':decision.reason,metrics,false,detail);
           return;
@@ -1231,7 +1233,7 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
           logSpeech(result.error,metrics);
           return;
         }
-        if(introductionAudio==='independent'&&isHello(heard.text)&&!c.frames.length&&c.recognizing===1){
+        if(!finishSpeaking()&&introductionAudio==='independent'&&isHello(heard.text)&&!c.frames.length&&c.recognizing===1){
           const epoch=c.epoch;
           const retry=await confirm(recognitionSignal(1200));
           if(!canDecideSpeech()||c.epoch!==epoch)return;
@@ -1263,7 +1265,12 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
           credibleSpeech();
           c.waitingCustomer=false;
           logSpeech('introduction_wellbeing_reply',metrics,true);
-          if(agentSpeaking()){
+          if(agentSpeaking()&&c.mediaPolicy?.faqInterruptions){
+            await interruptPlayback();
+            if(!canDecideSpeech())return;
+            releaseRecognition();
+            void turn({text:heard.text},recognition);
+          }else if(agentSpeaking()){
             c.afterPlaybackReply={text:heard.text,recognition,epoch:c.epoch};
           }else{
             releaseRecognition();
@@ -1311,8 +1318,11 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
           logSpeech('incomplete_fragment',metrics,false,detail);
           return;
         }
+        const callerInterrupt=c.mediaPolicy?.faqInterruptions&&decision.trusted&&!briefOverlap&&
+          !matchesPlayback(heard.text)&&!isGreetingOnly(heard.text)&&decision.reason!=='backchannel'&&
+          (decision.accepted||require('../../qaiser-gateway/office/faq-matching.cjs').inquiry(heard.text));
         const questionInterrupt=!briefOverlap&&decision.trusted&&interruptsWithQuestion(heard.text);
-        if(priority?.semanticPause&&(!decision.trusted||!decision.priority&&!questionInterrupt)){
+        if(priority?.semanticPause&&!callerInterrupt&&(!decision.trusted||!decision.priority&&!questionInterrupt)){
           logSpeech('priority_unconfirmed_resume',metrics,false,{...detail,finalReason:decision.reason});
           return;
         }
@@ -1328,7 +1338,7 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
           ['too_few_words','too_short_to_interrupt'].includes(decision.reason) &&
           !matchesPlayback(heard.text);
         const shortAnswerInterrupt=!briefOverlap&&deferUntilPlayback&&!isGreetingOnly(heard.text);
-        if(!decision.accepted&&!acceptsOffer&&!deferUntilPlayback&&!questionInterrupt){
+        if(!decision.accepted&&!acceptsOffer&&!deferUntilPlayback&&!questionInterrupt&&!callerInterrupt){
           logSpeech(decision.reason,metrics,false,detail);
           const unclearAudio=c.mediaPolicy?.clarificationAudio
             ? c.mediaPolicy.clarificationAudio(source,duringPlayback,c.lastOutputAt)
@@ -1367,7 +1377,12 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
           c.endOfferReply={payload:{text:heard.text},recognition};
           return;
         }
-        if(speaking&&(acceptsOffer||!questionInterrupt&&!shortAnswerInterrupt&&(deferUntilPlayback||!decision.priority&&(c.stepInterruptions||0)>=(c.hasCompletedSpeech?1:2)))){
+        // Keep ordinary caller turns until playback ends. Native actions retain priority.
+        if(finishSpeaking()&&agentSpeaking()&&!decision.priority&&!interruptsForHandoff(heard.text)){
+          if(!isGreetingOnly(heard.text))c.afterPlaybackReply={text:heard.text,recognition,epoch:c.epoch};
+          return;
+        }
+        if(speaking&&(acceptsOffer||!callerInterrupt&&!questionInterrupt&&!shortAnswerInterrupt&&(deferUntilPlayback||!decision.priority&&(c.stepInterruptions||0)>=(c.hasCompletedSpeech?1:2)))){
           logSpeech(acceptsOffer?'transfer_consent_deferred':'interruption_limit',metrics,false,detail);
           c.afterPlaybackReply={text:heard.text,recognition,epoch:c.epoch};
           return;
@@ -1402,7 +1417,7 @@ function createBridge({siteUrl,connectionId,sharedRoutes=[],secret,spoolDir,fetc
       c.playbackReady=false;c.processing=false;c.streamingRecognition?.abort();c.streamingRecognition=undefined;c.frames=[];c.pre=[];
       c.turnCarry=undefined;c.turnHoldUntil=undefined;
       c.endAfterPlayback=false;c.noResponseEnding=false;
-      void endCustomerCall(true,'voicemail_detected');
+      void endCustomerCall(true,'voicemail_detected','voicemail_detected',c.answerDetector?.voicemailDisposition);
     }
     async function endCustomerCall(localDeadline=false,reason='',evidence=reason,disposition){
       const absoluteDeadline=nativeDeadline(reason);
