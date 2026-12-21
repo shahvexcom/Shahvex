@@ -8,7 +8,7 @@ import { LiveCallListener } from "@/lib/live-call-listener";
 import styles from "./page.module.css";
 
 const endpoint = "/api/admin/groq-console/sip";
-type Snapshot = { id: string; active: boolean; recording: boolean; startedAt: string; endedAt?: string;
+type Snapshot = { customerPhone?:string; id: string; active: boolean; recording: boolean; startedAt: string; endedAt?: string;
   reason?: string; phase?:string; customer?:string; lead?:string; transcript: {role:string; text:string; at?:string}[] };
 
 export function callDuration(startedAt: string, now: number) {
@@ -82,10 +82,10 @@ export function SipLiveCall({ id, agentId, name, avatar, campaign, close }: {
     summary={<CallIdentity name={name} avatar={avatar} integration="SIP" outcome={outcome} />}>
     <div className={styles.callColumns}>
       <aside className={styles.callSidebar} aria-label="Call information">
-        <CallFacts agentId={agentId} campaign={campaign} start={call?.startedAt} end={call?.endedAt}
+        <CallFacts phone={call?.customerPhone} agentId={agentId} campaign={campaign} start={call?.startedAt} end={call?.endedAt}
           duration={call?.startedAt ? callDuration(call.startedAt,call.endedAt ? Date.parse(call.endedAt) : now) : undefined}
           outcome={outcome?.label} />
-        {call?.active&&call.customer&&<p>Customer {call.customer} {call.lead&&" · Lead "+call.lead}</p>}
+        {call?.active&&<p>{!call.customerPhone&&call.customer&&"Customer "+call.customer+" "}{call.lead&&"Lead "+call.lead}</p>}
         <p role="status" className={styles.callFeed}>{feed}
           {call?.active && call.recording && <span className={styles.recording}>● REC</span>}</p>
       </aside>

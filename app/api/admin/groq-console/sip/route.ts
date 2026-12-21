@@ -1,6 +1,6 @@
 import { isVerifiedSipCampaign, sipPilot } from "@/lib/verified-sip-campaign";
 import { nonEmptyScriptText, scriptText } from "@/lib/script-length";
-import { officeSipKeyFile, qaiserBulkDashboardEnabled, qaiserBulkRuntime, sipHistoryOverview } from "@/lib/sip-history-overview";
+import { liveCustomerPhone, officeSipKeyFile, qaiserBulkDashboardEnabled, qaiserBulkRuntime, sipHistoryOverview } from "@/lib/sip-history-overview";
 import { createHmac, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -319,6 +319,7 @@ export async function GET(request: Request) {
     return new Response(new ReadableStream({
       async start(controller) {
         let previous = "";
+        let phone:string|undefined;
         try {
           // Reopen periodically so the normal administrator authorization is rechecked.
           const until = Date.now() + 45000;
@@ -327,7 +328,8 @@ export async function GET(request: Request) {
               AbortSignal.any([request.signal, AbortSignal.timeout(5000)]));
             if (!result.ok) { await result.body?.cancel(); break; }
             const snapshot = await result.json();
-            const data = JSON.stringify(snapshot);
+            if(snapshot.id===selected.data)phone??=await liveCustomerPhone(selected.data,snapshot.agentId);
+            const data = JSON.stringify({...snapshot,customerPhone:phone});
             if (!stopped) controller.enqueue(encoder.encode(data === previous ? ": keepalive\n\n" : `data: ${data}\n\n`));
             if (!snapshot.active) break;
             previous = data;

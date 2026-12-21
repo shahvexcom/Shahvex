@@ -104,6 +104,22 @@ export async function sipHistoryOverview({page,size,outcome,search,office=false,
 }
 
 // Completed calls remain accessible to the authorized dashboard when a dialer retires.
+function customerPhone(record:{metadata?:{phoneNumber?:unknown}}) {
+  const phone=record.metadata?.phoneNumber;
+  return typeof phone==="string" && /^\+?[0-9]{3,20}$/.test(phone) ? phone : undefined;
+}
+
+// The SIP worker persists the same call record at connection and completion.
+export async function liveCustomerPhone(id:string,agentId:string) {
+  const office=officeCallId.test(id);
+  if(!office&&!qaiserCallId.test(id))return;
+  const home=office?dirname(officeSipKeyFile()):dirname(process.env.SHAHVEX_SIP_DASHBOARD_KEY_FILE||join(process.cwd(),".data","qaiser-sip-runtime","dashboard.key"));
+  for(const dir of office?[home]:[home,qaiserBulkRuntime()]){
+    const item=await readFile(join(dir,"history",id+".json"),"utf8").then(raw=>JSON.parse(raw)).catch(()=>null);
+    if(item?.callId===id&&item.agentId===agentId&&item.connection===(office?"office-sip":"qaiser-sip"))return customerPhone(item);
+  }
+}
+
 export async function archivedSipCall(id:string, recording:boolean, request:Request, actor?:string) {
   if(!qaiserCallId.test(id)&&!officeCallId.test(id))return null;
   const office=officeCallId.test(id);
@@ -120,7 +136,7 @@ export async function archivedSipCall(id:string, recording:boolean, request:Requ
     const audio=join(dir,"bridge","recordings",id+".wav");
     const {stat}=await import("node:fs/promises");
     const size=item.recordingId===id?(await stat(audio).catch(()=>null))?.size:0;
-    if(!recording)return Response.json({id,agentId:item.agentId,startedAt:item.startedAt,endedAt:item.endedAt,
+    if(!recording)return Response.json({id,customerPhone:customerPhone(item),agentId:item.agentId,startedAt:item.startedAt,endedAt:item.endedAt,
       duration:item.durationSeconds,campaignId:item.campaignId,reason:item.endReason,requests:item.providerRequests??item.groqRequests,
       latency:item.latency??[],recording:!!size&&size>44,transcript:item.transcript??[]},{headers});
     if(!size||size<=44)return null;

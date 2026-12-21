@@ -25,7 +25,7 @@ type Profile = {
   scriptId: string | null; normalConfidence: number; endpointMs: number; leadInMs: number; stt: string; model: string;
 };
 type Latency = { firstAudioSocketWriteMs?: number };
-type Call = { id: string; agentId: string; endedAt?:string; startedAt: string; campaignId?: string | null; duration: number; reason: string; requests: number;
+type Call = { customerPhone?:string; id: string; agentId: string; endedAt?:string; startedAt: string; campaignId?: string | null; duration: number; reason: string; requests: number;
   recording: boolean; latency: Latency[]; transcript?: { role: string; text: string; at?:string }[] };
 type Metric = { label: string; value: number };
 type Analytics = { failed: number; averageDuration: number | null; averageLatency: number | null;
@@ -169,7 +169,7 @@ async function loadSipDetails(call:HistoryCall,signal:AbortSignal) {
   if(!response.ok) throw Error("Details request failed");
   const detail=await response.json() as Call;
   const src=`${endpoint}?view=recording&id=${encodeURIComponent(call.id)}`;
-  return {...call,turns:detail.transcript?.filter(turn=>["assistant","user"].includes(turn.role)),
+  return {...call,customerPhone:detail.customerPhone,turns:detail.transcript?.filter(turn=>["assistant","user"].includes(turn.role)),
     recording:detail.recording ? {src,download:src+"&download=1"} : undefined};
 }
 

@@ -177,8 +177,8 @@ test('qualification and separate agreement in one turn transfer exactly once',()
  assert.notEqual(run(...base,'No, please transfer me.').last.action,'transfer');
  assert.notEqual(run(...base,'Maybe, please transfer me.').last.action,'transfer');
 });
-function botsAge(){
- const s=state({},source,{campaign:'BOTS'});
+function botsAge(campaign='BOTS'){
+ const s=state({},source,{campaign});
  const step=(text,options)=>decide(s,text,{available:true,...options});
  step('');step('Hello');
  assert.equal(step('fine').speech,s.script.rebate);
@@ -242,4 +242,24 @@ test('recorded length age reply needs verified speech and consistent affirmative
  for(const changes of [{question:undefined},{question:'Can I connect you?'},{metrics:{...sample.metrics,voicedMs:2400}},{heard:{text:'No.',confidence:.01}},{retry:async()=>({text:'No',confidence:.2})},{retry:async()=>({text:'Yeah?',confidence:.1})}])
   assert.equal(await recover({...sample,...changes},()=>async()=>1),false);
  assert.equal(await recover(sample,()=>async()=>0),false);
+});
+
+test('BOTS1 silently routes either age answer once and preserves refusals',()=>{
+ for(const answer of ['yes','no']){
+  const {s,step}=botsAge('BOTS1');
+  const count=s.utterances.length;
+  const reply=step(answer,{natural:true});
+  assert.equal(reply.action,'transfer');
+  assert.equal(reply.speech,'');
+  assert.equal(s.utterances.length,count);
+  assert.equal(s.answers.age,answer);
+  assert.equal(s.scriptQualified,true);
+  assert.equal(step(answer).action,'ignore');
+ }
+ for(const answer of ['maybe','no thanks',"don't transfer me",'stop calling']){
+  assert.notEqual(botsAge('BOTS1').step(answer,{natural:true}).action,'transfer');
+ }
+ assert.notEqual(botsAge('BOTS1').step('no',{available:false}).action,'transfer');
+ assert.notEqual(botsAge('BOTS2').step('no').action,'transfer');
+ assert.ok(botsAge('BOTS2').step('yes').speech);
 });

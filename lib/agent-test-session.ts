@@ -254,7 +254,7 @@ export async function handleTestSession(
       {
         async start(controller) {
           const started = performance.now();
-          let synthesized = false, pcmBytes = 0, endOffer = false;
+          let synthesized = false, silentHandoff = false, pcmBytes = 0, endOffer = false;
           const send = async (event: object) => {
             while ((controller.desiredSize ?? 0) <= 0) {
               abort.signal.throwIfAborted();
@@ -666,7 +666,9 @@ export async function handleTestSession(
                   if(reply.action==="clarify"){endOffer=true;await send({type:"end-offer"});}
                   if(transfer){
                     session.transferAnnouncementTurn=turnId;
-                    await send({type:"handoff-announcement",announcement:reply.speech,strictRule:reply.speech,immediate:false,startHandoffOnAudio:true});
+                    silentHandoff=progress.bots1 && !reply.speech;
+                    await send({type:"handoff-announcement",announcement:reply.speech,strictRule:reply.speech,
+                      immediate:silentHandoff,startHandoffOnAudio:!silentHandoff});
                   }
                   if(closing){progress.stage="ended";session.endedReason=reply.reason==="abusive_language"?"abusive_language":"customer_request";}
                   await send({type:"office-state",revision:progress.revision,position:progress.position,
@@ -2216,7 +2218,7 @@ export async function handleTestSession(
               });
             }
           } finally {
-            if (!synthesized && !abort.signal.aborted && session.transferAnnouncementTurn === turnId)
+            if (!synthesized && !silentHandoff && !abort.signal.aborted && session.transferAnnouncementTurn === turnId)
               session.transferAnnouncementTurn = undefined;
             if ((!synthesized || abort.signal.aborted) && session.speechPhase === "introduction" && !session.introPlaybackComplete) session.introRestartPending = true;
             if(strict&&answer.trim()){

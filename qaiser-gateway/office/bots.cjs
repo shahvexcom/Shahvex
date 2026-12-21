@@ -13,7 +13,7 @@ function state(session,source,context={}){
    const plan=compile(source,context.scope);
    // Keep the saved campaign and shared compiled plan immutable.
    const script=Boolean(context.campaign)&&plan.allowTransfer ? {...plan,scriptTransfer:true}:plan;
-   sessions.set(session,{script,faqInterruptions:context.faqInterruptions===true,botsCampaign:Boolean(context.campaign),revision:context.revision||script.revision,stage:'start',position:-1,
+   sessions.set(session,{script,bots1:context.campaign==='BOTS1',faqInterruptions:context.faqInterruptions===true,botsCampaign:Boolean(context.campaign),revision:context.revision||script.revision,stage:'start',position:-1,
     asked:{},answers:{},qualifications:{},completed:[],actions:[],utterances:[],history:[],consent:undefined,
     prompts:{...require('./safeguards.json'),...context.prompts}});
  }
@@ -39,6 +39,7 @@ function decide(s,text='',{available=false,failed=false,offerPlayed=true,interru
  const p=s.script,t=norm(text).replace(/^(hello|hi|hey|no|yeah|yes|okay|ok) \1$/,'$1');
  const prompt=k=>p[k]||s.prompts[k]||'';
  const say=(speech='',action='listen',reason='')=>{
+   if(s.bots1&&action==='transfer')speech='';
    if(speech)s.utterances.push({stage:s.stage,speech});
    if(['transfer','hangup'].includes(action))s.actions.push({action,reason,at:Date.now()});
    return {speech,action,reason};
@@ -253,7 +254,9 @@ function decide(s,text='',{available=false,failed=false,offerPlayed=true,interru
  if(!age&&current.qualifying&&value==='UNKNOWN'&&s.asked[current.id]<current.limit)return ask(current);
  s.answers[current.id]=value;
  if(current.qualifying){
-   const pass=!current.pass||current.pass==='any'||current.pass.split('|').map(norm).includes(value);
+   // BOTS1 routes either definite age answer. Preserve the actual answer for reporting.
+   const answeredAge=s.bots1&&age&&(value==='yes'||value==='no');
+   const pass=answeredAge||!current.pass||current.pass==='any'||current.pass.split('|').map(norm).includes(value);
    s.qualifications[current.id]=value==='UNKNOWN'?'UNKNOWN':pass?'PASS':'FAIL';
    if(!pass&&value!=='UNKNOWN'){s.completed.push(current.id);return end(p.close,'disqualified');}
  }

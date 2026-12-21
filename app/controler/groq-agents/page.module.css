@@ -428,3 +428,9 @@
 .kpiTrack::-webkit-scrollbar,.carousel::-webkit-scrollbar { display:none; }
 
 .sipDialerState { margin:.35rem .85rem .1rem; color:var(--muted,#704a34); font-size:.82rem; }
+
+.customerPhone { grid-column:1/-1; }
+.customerPhone dd { display:flex; align-items:center; justify-content:space-between; gap:.5rem; flex-wrap:wrap; }
+.customerPhone dd > span { user-select:all; font-size:.95rem; }
+.customerPhone button { display:inline-flex; align-items:center; gap:.35rem; cursor:pointer; padding:.4rem .65rem; border:1px solid #e1bea3; border-radius:8px; background:white; color:#8b4216; font:inherit; }
+.customerPhone button:hover { background:#ffeedb; }

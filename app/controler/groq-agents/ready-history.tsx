@@ -9,6 +9,7 @@ import { ConsoleModal } from "./console";
 import styles from "./page.module.css";
 
 export type HistoryCall = {
+  customerPhone?:string;
   id:string; agentId:string; name:string; avatar?:string; campaign?:string | null;
   start?:string | null; end?:string | null; duration?:number | null;
   outcome:{label:string; tone:string}; recording?:{src:string; download:string};
@@ -94,7 +95,7 @@ export function ReadyHistory({integration,filters,refresh,load,details,extraFilt
       summary={<CallIdentity name={selected.name} avatar={selected.avatar} integration={integration} outcome={selected.outcome} />}>
       <div className={styles.callColumns}>
         <aside className={styles.callSidebar} aria-label="Call information">
-          <CallFacts agentId={selected.agentId} campaign={selected.campaign} start={selected.start} end={selected.end}
+          <CallFacts phone={detail?.customerPhone} agentId={selected.agentId} campaign={selected.campaign} start={selected.start} end={selected.end}
             duration={formatDuration(selected.duration)} outcome={selected.outcome.label} />
           <section className={styles.recordingPanel} aria-label="Call recording">
             <h3>Call recording</h3>
