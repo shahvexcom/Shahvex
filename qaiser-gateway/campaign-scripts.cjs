@@ -257,6 +257,6 @@ function openCampaignScripts(runtime, legacyAgents) {
 
 function officeContext(owner){
   const {campaign,revision,connection,prompts,faqInterruptions}=pinned.get(owner)||{};
-  return {scope:JSON.stringify([connection,campaign,revision]),revision,prompts,campaign,faqInterruptions};
+  return {scope:JSON.stringify([connection,campaign,revision]),connection,revision,prompts,campaign,faqInterruptions};
 }
 module.exports = { officeContext, isOfficeBots: owner=>pinned.get(owner)?.officeBots===true, sipDiagnosticSilence, isOfficeDiagnosticSip, sipOpeningStage, sipAudioCacheRevision, sipHybridReply, sipHybridEnabled, sipSafeSpeech, sipQuestionProgress, sipProgressSpeech, activeRoutingCampaign, campaignIdValid, compile, openCampaignScripts, pin, unpin, sipMessages, isUnifiedSip, isPlainSip, isExpandedQaiserSip, sipOpeningPitch, sipPlainGreeting, sipUnclearSpeechPrompt, hasSipNativeHandoff, sipCerebrasKey, isOfficeCerebrasSip, sipMandatoryScript };

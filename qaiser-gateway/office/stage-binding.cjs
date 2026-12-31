@@ -60,7 +60,7 @@ async function stageOfficeBinding({ database, registry, route, actor, backupFile
     media: { adaptiveSpeech: true, minimumConfidence: 0.15, playbackGainDb: 3, initialSpeechSeconds: 22,
       ...(Number.isInteger(silenceSeconds) && silenceSeconds >= 1 && silenceSeconds <= 600 && { silenceSeconds }) },
     ...(Number.isInteger(maxDurationSeconds) && maxDurationSeconds >= 1 &&
-      { maxCallDurationSeconds: Math.min(maxDurationSeconds,900) }),
+      { maxCallDurationSeconds: maxDurationSeconds }),
     recording: false,
     ...(override === undefined ? {} : { override }),
   };

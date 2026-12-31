@@ -30,9 +30,9 @@ function resemblesPlayback(audio, reference, next) {
   return false;
 }
 
-function classifyIntroductionAudio(frames, history) {
+function classifyIntroductionAudio(frames, history, minimumFrames = 10) {
   const voiced = frames.filter(frame => frame.voiced && frame.audio.length === 320);
-  if (voiced.length < 10 || voiced.length > 50) return 'unknown';
+  if (voiced.length < minimumFrames || voiced.length > 50) return 'unknown';
   let covered = 0;
   const delays = new Map();
   for (const frame of voiced) {

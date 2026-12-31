@@ -51,7 +51,7 @@ function campaignControls(settings={}) {
   const duration=controls.maxDurationSeconds;
   const silence=controls.silenceSeconds;
   return {
-    ...(Number.isInteger(duration)&&duration>0&&{maxCallDurationSeconds:Math.min(duration,900)}),
+    ...(Number.isInteger(duration)&&duration>0&&{maxCallDurationSeconds:duration}),
     ...(Number.isInteger(silence)&&silence>0&&silence<=600&&{silenceSeconds:silence}),
   };
 }

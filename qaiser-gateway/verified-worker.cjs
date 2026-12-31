@@ -44,19 +44,25 @@ function officeIdentity(body,scope,metadata,campaign,preAnswer=false){
  const m={...metadata},status=inspectOffice(body,scope,m,campaign);
  if(status==='matched'||(preAnswer&&status==='queue_matched'))return m.remote;
 }
-async function verifiedIdentity(client,scope,m,campaign,preAnswer,log=()=>{},schema={}){
+async function verifiedIdentity(client,scope,m,campaign,preAnswer,log=()=>{},schema={},valid=()=>true){
  // Each sample shares one deadline across the live row and optional lead lookup.
- const metadata={...m};
- let needsLead=schema.needsLead===true;
- return correlate({scope,metadata,campaign,preAnswer,inspect:inspectOffice,log,
-   budget:preAnswer?3000:8000,reads:preAnswer?1:80,readTimeout:1800,valid:()=>true,
+ const metadata={...m},pendingQueue=Symbol();
+ let needsLead=schema.needsLead===true, waitingForBridge=false, queueSamples=needsLead ? 1 : 0;
+ return correlate({scope,metadata,campaign,preAnswer,retryTransport:true,inspect(body,...args){
+     if(body===pendingQueue)return 'queue_matched';
+     const result=inspectOffice(body,...args);
+     if(preAnswer) schema.verifiedQueue=result==='queue_matched';
+     waitingForBridge=!preAnswer&&result==='queue_matched'&&++queueSamples>=2;
+     return result;
+   },log,
+   budget:preAnswer?3000:(schema.verifiedQueue?11500:8000),reads:preAnswer?2:116,readTimeout:1800,valid,
    async read(campaign,signal){
      // When the live endpoint omits identity columns, overlap fresh reads
      // on subsequent polls. Never reuse a previous sample's lead data.
      const lookup=()=>client.api({function:'lead_all_info',lead_id:m.leadId,stage:'pipe',header:'YES'},signal);
      const [body,parallelLead]=await Promise.all([
        client.api({function:'logged_in_agents',campaigns:campaign,stage:'pipe',header:'YES'},signal),
-       needsLead?lookup():undefined
+       needsLead&&!waitingForBridge?lookup():undefined
      ]);
      const [header,...lines]=body.trim().split(/\r?\n/);
      const keys=header.toLowerCase().split('|').map(k=>k.trim());
@@ -64,6 +70,11 @@ async function verifiedIdentity(client,scope,m,campaign,preAnswer,log=()=>{},sch
      if(!missing.length)return body;
      if(!/^[1-9]\d*$/.test(m.leadId)||!lines.length||!keys.includes('callerid'))return body;
      schema.needsLead=needsLead=true;
+     // Count preflight discovery toward the two samples before roster-only polling.
+     // QUEUE cannot authorize audio. INCALL always requires a fresh lead read.
+     if(waitingForBridge&&classify(body,scope,metadata,campaign)==='queue_matched'){
+       return pendingQueue;
+     }
      const lead=require('./office/native-office.cjs').nativeRow(parallelLead??await lookup());
      if(lead.lead_id!==m.leadId||lead.phone_number!==m.phoneNumber||lead.list_id!==m.listId){
        log('lead_lookup_mismatch');return;
@@ -71,9 +82,28 @@ async function verifiedIdentity(client,scope,m,campaign,preAnswer,log=()=>{},sch
      return [header+'|'+missing.join('|'),...lines.map(line=>line+'|'+missing.map(k=>lead[k]).join('|'))].join('\n');
    }});
 }
+// Batch only callers waiting BEFORE dispatch. A late arrival must never
+// inherit a snapshot taken before its INVITE or its answer.
+function createRosterBatcher(){
+ const rosters=new Map();
+ return function sharedRoster(client,scope,campaign){
+   const key=JSON.stringify([scope.connection,scope.origin,campaign]);
+   return {api(fields,signal){
+     if(fields.function!=='logged_in_agents')return client.api(fields,signal);
+     if(!rosters.has(key)){
+       const pending=new Promise(resolve=>setTimeout(resolve,35)).then(()=>{
+         rosters.delete(key);
+         return client.api(fields,AbortSignal.timeout(1750));
+       });
+       rosters.set(key,pending);
+     }
+     return rosters.get(key);
+   }};
+ };
+}
 function officeChecks(){
  const pending=new Map();
- return async function check(client,scope,metadata,campaign,preAnswer,log){
+ return async function check(client,scope,metadata,campaign,preAnswer,log,valid){
    const key=JSON.stringify([scope.connection,scope.origin,scope.extension,scope.externalExtension,campaign,
      metadata.nativeCallId,metadata.leadId,metadata.listId,metadata.phoneNumber]);
    const now=performance.now();
@@ -85,7 +115,7 @@ function officeChecks(){
    }else if(prior||pending.size>=4096){log('duplicate_or_full');return}
    // Only carry the endpoint shape between checks, never the lead values.
    const schema=prior?.schema??{};
-   const remote=await verifiedIdentity(client,scope,prior?{...metadata,remote:prior.remote}:metadata,campaign,preAnswer,log,schema);
+   const remote=await verifiedIdentity(client,scope,prior?{...metadata,remote:prior.remote}:metadata,campaign,preAnswer,log,schema,valid);
    if(remote&&preAnswer)pending.set(key,{remote,schema,until:performance.now()+15000});
    return remote;
  };
@@ -181,7 +211,8 @@ async function main(){
  // Each pre/post request owns a fresh binding. Keep authentication out of
  // the serializable binding, campaign state and all later native actions.
  const admissionRows=new WeakMap();
- async function resolveNativeRemote({metadata,campaign,binding,preAnswer=false}){
+ const sharedRoster=createRosterBatcher();
+ async function resolveNativeRemote({metadata,campaign,binding,preAnswer=false,valid}){
   if(!enabled&&!test)return;
   if(config.connection==='office-sip'){
    if(!binding)return;
@@ -195,7 +226,7 @@ async function main(){
    // Route membership and the native read are independent. The locked
    // admission transaction still verifies the exact route after INCALL.
    const [remote,{rows:routes}]=await Promise.all([
-     checkOffice(client,scope,metadata,campaign,preAnswer,log),
+     checkOffice(sharedRoster(client,scope,campaign),scope,metadata,campaign,preAnswer,log,valid),
      db.query(`select r.remote_agent from sip_verified_campaign_routes r
        join campaign_definitions d on d.id=r.campaign_id and d.connection_id=r.connection_id
        join campaign_agent_assignments ca on ca.agent_id=r.agent_id and ca.campaign_id=d.id
@@ -240,6 +271,26 @@ async function main(){
    ...config.transfer, connection:scope.connection, host:new URL(scope.origin).hostname
   },secret);
  }else if(config.connection==='office-sip'){
+  deps.callingAdapter.nativeStatuses=async profiles=>{
+    const batches=new Map(),result=new Map();
+    for(const agent of profiles){
+      if(!agent.enabled)continue;
+      const key=JSON.stringify([agent.connectionId,agent.campaignId]);
+      if(!batches.has(key))batches.set(key,[]);
+      batches.get(key).push(agent);
+    }
+    await Promise.all([...batches.values()].map(async agents=>{
+      const first=agents[0];
+      try{
+        const cfg=await require('./sip-config.cjs').settingsFor(db,first.connectionId);
+        if(!cfg?.settings||!cfg.verifiedAt)return;
+        const client=await require('./office/native-office.cjs').officeRequest(db,cfg);
+        const body=await client.api({function:'logged_in_agents',campaigns:first.campaignId,stage:'pipe',header:'YES'},AbortSignal.timeout(1800));
+        for(const a of agents)result.set(a.id,diagnosticStatus(body,{externalExtension:cfg.settings.externalExtension},a));
+      }catch{/* Do not infer READY from an unavailable native roster. */}
+    }));
+    return result;
+  };
   const handlers=new Map();
   deps.callingAdapter.binding=async destination=>{
    if(!enabled||!/^\d{2,20}$/.test(destination))return;
@@ -284,4 +335,4 @@ async function main(){
  }else for(const signal of ['SIGTERM','SIGINT'])process.once(signal,stop);
 }
 if(require.main===module)main().catch(e=>{console.error(e.name,e.code||'startup failed',e.stack.split('\n')[1]);process.exit(1)});
-module.exports={officeChecks,verifiedIdentity,officeIdentity,adapter,resolveLive,diagnosticStatus};
+module.exports={createRosterBatcher,officeChecks,verifiedIdentity,officeIdentity,adapter,resolveLive,diagnosticStatus};

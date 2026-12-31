@@ -1,0 +1,12 @@
+/var/log/shahvex-sip-relay/gateway.log {
+    daily
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 asterisk asterisk
+    postrotate
+        /usr/sbin/asterisk -C /etc/shahvex-sip-relay/asterisk.conf -rx "logger reload"
+    endscript
+}

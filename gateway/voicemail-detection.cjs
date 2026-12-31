@@ -66,6 +66,9 @@ function isVoicemailGreeting(value, recent = []) {
   // Carrier and mailbox recordings observed in live calls often arrive in
   // separate recognition fragments. Require distinctive recorded prompts.
   if (
+    /\bwhen you(?:'ve| have)? finish(?:ed)? recording[, ]+(?:you may |simply )?hang up or\b/i.test(context) ||
+    /\bhang up or press (?:pound|one|1|the pound key) for (?:more|further) options\b/i.test(context) ||
+    /^(?:and )?cannot accept messages at this time[.! ]*$/i.test(text) ||
     /^welcome to verizon wireless\b/i.test(text) ||
     /\b(?:voicemail|voice mail) box\b[\s\S]{0,80}\b(?:not been set up|not set up|hasn't been set up)\b/i.test(
       context,
@@ -117,6 +120,14 @@ function isVoicemailGreeting(value, recent = []) {
       .replace(/\s+/g, " ")
       .trim();
   const prompt = clean(context);
+  // Combine split mailbox instructions without inferring a machine from
+  // a personal name, a pause, or a request to call back alone.
+  if (
+    /\b(?:please )?(?:leave|record) (?:me |us )?(?:your |a )?name (?:and |your )?(?:phone |telephone |callback |call back )?number\b.{0,90}\b(?:after the (?:beep|tone)|at the tone|i'll (?:get back to|call) you|we'll (?:get back to|call) you)\b/i.test(prompt) ||
+    /\b(?:the |this )?(?:mailbox|voice ?mail box) (?:you (?:have )?(?:called|reached)|belonging to .{1,50}) (?:is full|has not been set up|is not accepting messages)\b/i.test(prompt) ||
+    /\b(?:the (?:wireless )?customer|the subscriber|the person) you (?:have )?(?:called|dialed|are trying to reach)\b.{0,90}\b(?:has not set up|hasn't set up|does not have) (?:their |a |an )?(?:voice ?mail|mailbox|voice messaging service)\b/i.test(prompt) ||
+    /\b(?:you've reached|you have reached|sorry (?:i|we) missed your call)\b.{0,85}\b(?:leave|record) (?:your |a )?(?:name and (?:phone )?number|brief message|detailed message)\b/i.test(prompt)
+  ) return true;
   // A carrier may retry after silence or play its mailbox menu in separate turns.
   if (
     /\bwe (?:didn't|did not) get your message (?:either )?because (?:you (?:were not|weren't) speaking|of a bad connection)\b/i.test(prompt) ||

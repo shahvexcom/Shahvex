@@ -37,7 +37,7 @@ async function* pcm(body) {
   if (!bytes || bytes % 2) throw Error('Incomplete Pocket TTS audio');
 }
 
-function createPool({ directory, cores = [0, 2, 4, 6], queueLimit = 48 }) {
+function createPool({ directory, profile, cores = [0, 2, 4, 6], queueLimit = 48 }) {
   const workers = cores.map(core => ({ core, child: null, port: 0, busy: false, timer: null }));
   if (!cores.length || cores.length > 20 || new Set(cores).size !== cores.length ||
       cores.some(core => !Number.isInteger(core) || core < 0))
@@ -70,8 +70,8 @@ function createPool({ directory, cores = [0, 2, 4, 6], queueLimit = 48 }) {
   function startWorker(worker) {
     const child = spawn('nice', ['-n', '5', 'taskset', '-c', String(worker.core),
       path.join(directory, 'pocket-tts'), 'serve', '--host', loopback, '--port', '0',
-      '--config', path.join(directory, 'config.yaml'),
-      '--default-voice', path.join(directory, 'lauren.safetensors')], {
+      '--config', path.join(profile?.root || directory, 'config.yaml'),
+      '--default-voice', profile ? path.join(profile.root, 'unified.safetensors') : path.join(directory, 'lauren.safetensors')], {
       env: { PATH: process.env.PATH, LANG: process.env.LANG || 'C.UTF-8',
         CUDA_VISIBLE_DEVICES: '', HF_HUB_OFFLINE: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -158,8 +158,17 @@ async function readRequest(request) {
   return input;
 }
 
+function sendWave(res, header, data) {
+  const wav = Buffer.from('524946460000000057415645666d74201000000001000100c05d000080bb0000020010006461746100000000','hex');
+  wav.writeUInt32LE(data.length + 36,4);
+  wav.writeUInt32LE(data.length,40);
+  res.writeHead(200, { ...header, 'content-type': 'audio/wav', 'cache-control': 'no-store' });
+  res.end(Buffer.concat([wav,data]));
+}
+
 function createPocketServer(options) {
-  const pool = createPool(options);
+  const profile = require('./lauren-v2.cjs').loadLaurenV2(options.directory);
+  const pool = createPool({...options, profile});
   const server = http.createServer(async (req, res) => {
     const respond = (code, value) => {
       res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -168,7 +177,7 @@ function createPocketServer(options) {
     if (req.method === 'GET' && req.url === '/voices') {
       const ready = pool.status().status === 'ready';
       return respond(ready ? 200 : 503, ready ? { default_voice: 'lauren',
-        voices: [{ id: 'lauren', name: 'Lauren', gender: 'female', language: 'English', selectable: true }] } : {});
+        voices: [{ id: 'lauren', name: profile ? 'Lauren Voice V2' : 'Lauren', gender: 'female', language: 'English', selectable: true }] } : {});
     }
     if (req.method === 'GET' && req.url === '/health') {
       const status = pool.status();
@@ -181,6 +190,15 @@ function createPocketServer(options) {
     let lease;
     try {
       const input = await readRequest(req);
+      const clip = profile?.lookup(input.text);
+      if (clip) {
+        const header = {'x-tts-queue-ms':'0','x-voice-delivery':clip.delivery};
+        if (req.url === '/stream') {
+          res.writeHead(200, {...pcmHeaders,...header});
+          return res.end(clip.pcm);
+        }
+        return sendWave(res, header, clip.pcm);
+      }
       const admission = AbortSignal.any([signal, AbortSignal.timeout(22000)]);
       const call = req.headers['x-shahvex-tts-call'];
       lease = await pool.acquire(admission,
@@ -205,11 +223,7 @@ function createPocketServer(options) {
         const chunks = [];
         for await (const chunk of pcm(upstream.body)) chunks.push(chunk);
         const data = Buffer.concat(chunks);
-        const wav = Buffer.from('524946460000000057415645666d74201000000001000100c05d000080bb0000020010006461746100000000','hex');
-        wav.writeUInt32LE(data.length + 36,4);
-        wav.writeUInt32LE(data.length,40);
-        res.writeHead(200, { ...header, 'content-type': 'audio/wav', 'cache-control': 'no-store' });
-        res.end(Buffer.concat([wav,data]));
+        sendWave(res, header, data);
       }
     } catch (error) {
       if (!res.headersSent && !res.destroyed) respond(error.status || 503, { error: 'Lauren synthesis unavailable' });

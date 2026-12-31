@@ -47,7 +47,7 @@ function createDashboard({ config, configFile, runtime, assignments, sessions, r
       : call.hangupTask || call.adminHangup || call.closing ? 'Hanging up' : 'In call';
     return {phase, customer:digits.length>=4 ? '•••• '+digits.slice(-4) : undefined,lead:call.metadata?.leadId};
   }
-  const profileView = agent => {
+  const profileView = (agent, presence) => {
     const call = sessions.get(reservations.get(agent.destination));
     const source = registeredProfiles ? call?.compiled?.core : agent.scriptMode === 'inherited'
       ? campaignScripts.resolve(agent, agent.campaignId || activeRoutingCampaign)?.agent.session?.script
@@ -64,7 +64,7 @@ function createDashboard({ config, configFile, runtime, assignments, sessions, r
     ...configureMediaProfile(agent.media), stt: 'Parakeet', model: manifestProvider === 'Cerebras' ? require('../gateway/cerebras-reply.cjs').model
       : agent.provider === 'Cerebras' ? 'qwen-3.8-27b' : 'openai/gpt-oss-20b', endpointMs: 220,
     normalConfidence: config.speech?.minConfidence ?? 0.55, leadInMs: agent.session?.laurenSpeed === undefined ? 100 : 40,
-    state: status(agent), startedAt: call?.history?.startedAt ?? null,
+    state: status(agent, presence), startedAt: call?.history?.startedAt ?? null,
     activeCall: call?.history && !call.history.endedAt ? { id: call.token, recording: !!call.recorder?.active, ...liveInfo(call) } : null,
     rollback: Boolean(agent.management?.snapshot),
     });
@@ -194,7 +194,44 @@ function createDashboard({ config, configFile, runtime, assignments, sessions, r
     return { body: { profile: profileView(next), revision: revision(config) } };
   }
 
-  return (data, res) => {
+  // A full Office history scan must not block media and admission callbacks.
+  // Recheck the current profile set per request, including cache hits.
+  let summaryCache = new Map(), pendingScan;
+  async function officeHistory() {
+    const next = new Map();
+    const files = await fs.promises.readdir(historyDir);
+    let start = performance.now();
+    for (const file of files) {
+      if (performance.now()-start >= 4) {
+        await new Promise(resolve=>setImmediate(resolve));
+        start = performance.now();
+      }
+      if (!file.endsWith('.json')) continue;
+      const id = file.slice(0,-5);
+      if (!callId.test(id)) continue;
+      try {
+        const full = path.join(historyDir,file);
+        const stat = fs.statSync(full);
+        const prior = summaryCache.get(file);
+        if (prior && prior.ino===stat.ino && prior.mtime===stat.mtimeMs && prior.size===stat.size) {
+          next.set(file, prior);
+          continue;
+        }
+        const {callId:actual, agentId, startedAt, endedAt, durationSeconds, campaignId,
+          inputTokens, outputTokens, endReason, providerRequests, groqRequests, provider,
+          cachedInputTokens, recordingId, latency} = readJson(full);
+        if (actual!==id || !endedAt) continue;
+        next.set(file,{ino:stat.ino,mtime:stat.mtimeMs,size:stat.size,entry:{
+          callId:id,agentId,startedAt,endedAt,durationSeconds,campaignId,inputTokens,
+          outputTokens,endReason,providerRequests,groqRequests,provider,cachedInputTokens,
+          recordingId,latency}});
+      } catch { /* Missing or partial write. Retry on next refresh. */ }
+    }
+    summaryCache = next;
+    return Array.from(next.values(),v=>v.entry);
+  }
+
+  return (data, res, presence) => {
     if (typeof data.actor !== 'string' || !/^[\w-]{1,100}$/.test(data.actor)) return fail(400, 'Invalid administrator');
     if (data.action === 'update' || data.action === 'rollback')
       return syncNative ? fail(409, 'Qaiser availability is managed by VICIdial')
@@ -254,13 +291,25 @@ function createDashboard({ config, configFile, runtime, assignments, sessions, r
       return call ? { body: { ...callView(call), transcript: call.transcript || [] } } : fail(404, 'Call not found');
     }
     if (data.action !== 'status') return fail(400, 'Unsupported request');
-    const calls = fs.readdirSync(historyDir).filter(file => file.endsWith('.json')).map(file => readCall(file.slice(0, -5))).filter(Boolean)
-      .sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
+    if (office && registeredProfiles) {
+      pendingScan ??= officeHistory().finally(()=>{pendingScan=undefined;});
+      return pendingScan.then(entries=>{
+        const agents = registeredProfiles();
+        const allowed = new Set([...officeIds,...agents.map(a=>a.id)]);
+        return renderStatus(data,presence,entries.filter(e=>allowed.has(e.agentId)),agents);
+      });
+    }
+    const calls = fs.readdirSync(historyDir).filter(file => file.endsWith('.json')).map(file => readCall(file.slice(0, -5))).filter(Boolean);
+    return renderStatus(data,presence,calls,registeredProfiles?.() ?? [...assignments.values()]);
+  };
+
+  function renderStatus(data,presence,calls,agents) {
+    calls.sort((a,b)=>String(b.startedAt).localeCompare(String(a.startedAt)));
     const historyPage = data.historyPage;
     if (historyPage !== undefined && (!Number.isSafeInteger(historyPage) || historyPage < 1 || historyPage > 100000))
       return fail(400, 'Invalid history page');
     const historyOffset = historyPage ? (historyPage - 1) * 10 : 0;
-    const profiles = (registeredProfiles?.() ?? [...assignments.values()]).map(profileView);
+    const profiles = agents.map(agent => profileView(agent, presence && reservations.has(agent.destination) ? "BUSY" : presence?.get(agent.id)));
     if(office){
       const previous=new Map();
       for(const call of calls)if(!previous.has(call.agentId))previous.set(call.agentId,call.endReason);

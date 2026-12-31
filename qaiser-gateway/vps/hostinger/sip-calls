@@ -1,0 +1,37 @@
+#!/usr/bin/python3
+"""Read 9040 relay events, newest first, with optional phone filters."""
+import gzip
+import sys
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+numbers = list(dict.fromkeys(sys.argv[1:]))
+if any(not n.isdigit() for n in numbers):
+    sys.exit('Usage: sip-calls [number ...]')
+calls = {}
+matched = set()
+for path in Path('/var/log/shahvex-sip-relay').glob('gateway.log*'):
+    with (gzip.open if path.suffix == '.gz' else open)(path, 'rt', errors='replace') as log:
+        for line in log:
+            _, marker, payload = line.partition('SV9040 ts=')
+            if not marker:
+                continue
+            fields = dict(item.split('=', 1) for item in ('ts=' + payload).split() if '=' in item)
+            phone = fields.get('num', '')
+            hits = [n for n in numbers if phone.endswith(n)]
+            if numbers and not hits:
+                continue
+            matched.update(hits)
+            key = (int(fields['ts']), fields['id'])
+            calls.setdefault(key, {})[fields['event']] = fields
+fmt = '{:<19} {:<14} {:<10} {:<14} {:<6} {}'
+print(fmt.format('PKT', 'Number', 'Campaign', 'Relay result', 'Cause', 'Talk(s)'))
+for (stamp, uid), events in sorted(calls.items(), reverse=True)[:None if numbers else 30]:
+    info = events.get('REJECTED') or events.get('END') or events['RECEIVED']
+    result = 'REJECTED' if 'REJECTED' in events else info.get('status', 'RECEIVED') or 'UNKNOWN'
+    when = datetime.fromtimestamp(stamp, ZoneInfo('Asia/Karachi')).strftime('%Y-%m-%d %H:%M:%S')
+    print(fmt.format(when, info['num'] or '-', info['campaign'] or '-', result, info.get('cause') or '-', info.get('seconds') or '-'))
+for n in numbers:
+    if n not in matched:
+        print(fmt.format('-', n, '-', 'NO RECORD', '-', '-'))

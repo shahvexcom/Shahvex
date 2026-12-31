@@ -155,7 +155,7 @@ test('website route denies anonymous, scoped, and cross-origin requests before r
     '@/lib/script-length': {nonEmptyScriptText:require('zod').string().min(1),scriptText:require('zod').string()},
     '@/lib/sip-history-overview': { qaiserBulkDashboardEnabled:()=>false, sipHistoryOverview: async filters => {
       assert.equal(admin?.superAdmin,true);
-      assert.deepEqual(filters,{page:2,size:25,outcome:'failed',search:'lauren',actor:'approved-admin'});
+      assert.deepEqual(filters,{page:2,size:25,outcome:'failed',search:'lauren',actor:'approved-admin',connection:undefined});
       return {calls:[],total:1};
     } },
     '@/lib/groq-console': { groqConsoleAdmin: async () => admin },
@@ -279,4 +279,25 @@ test('SIP management receives call-scoped PCM and closes the exact synthetic med
     tester.createTesterService=originalTester;
     global.fetch=originalFetch;
   }
+});
+
+test('Office history refresh scopes cached summaries to current profiles and notices deletion',async t=>{
+  const {runtime}=fixture(t);
+  const id='9100'+randomUUID().slice(4);
+  const target=path.join(runtime,'history',id+'.json');
+  const profile={id:'dynamic-only',destination:'9100'};
+  let agents=[profile];
+  const dashboard=createDashboard({runtime,config:{connection:'office-sip',agents:[],capacity:2},
+    registeredProfiles:()=>agents,status:()=> 'READY',sessions:new Map(),reservations:new Map(),campaignScripts:{}});
+  const load=async()=> (await dashboard({actor:'admin',action:'status'})).body.calls;
+  fs.writeFileSync(target,JSON.stringify({callId:id,agentId:profile.id,endedAt:'now',transcript:['private']}));
+  const [a,b]=await Promise.all([load(),load()]);
+  assert.deepEqual(a,b);
+  assert.equal(a[0].id,id);
+  assert.equal(a[0].transcript,undefined);
+  agents=[];
+  assert.equal((await load()).length,0);
+  agents=[profile];
+  fs.unlinkSync(target);
+  assert.equal((await load()).length,0);
 });

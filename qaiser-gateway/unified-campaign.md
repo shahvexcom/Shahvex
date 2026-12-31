@@ -2,7 +2,7 @@
 
 The backend opt-in is `SHAHVEX_SIP_UNIFIED_CAMPAIGNS=1`. It reads the approved website campaign by verified connection UUID and external campaign ID. Both the connection and campaign must be enabled, and campaign intake must be RUNNING. The runtime pins the effective instructions and controls at admission. Later edits apply to subsequent admissions.
 
-The isolated Office pilot continues to use its explicitly authorized revision and one-call gate. Outside pilot mode, an authorized registry override takes precedence over the campaign text. Website campaign controls still apply to an override. Otherwise, the runtime uses the saved campaign and its reviewed sections. Unspecified timeouts use the existing profile defaults. The SIP duration is capped by the gateway's 900-second limit.
+The isolated Office pilot continues to use its explicitly authorized revision and one-call gate. Outside pilot mode, an authorized registry override takes precedence over the campaign text. Website campaign controls still apply to an override. Otherwise, the runtime uses the saved campaign and its reviewed sections. Unspecified timeouts use the existing profile defaults. The SIP worker uses the campaign duration in seconds. The gateway does not impose a separate duration limit.
 
 The source limit is 200,000 Unicode characters. The SIP prompt has a separate mandatory-content budget. Use explicit optional reference sections for supported lookup. Missing openings, missing disclosures, and oversized mandatory instructions block execution and require review. The SIP transport must authorize external actions before the worker can execute them.
 

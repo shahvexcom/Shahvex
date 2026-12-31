@@ -12,7 +12,7 @@ export type HistoryCall = {
   customerPhone?:string;
   id:string; agentId:string; name:string; avatar?:string; campaign?:string | null;
   start?:string | null; end?:string | null; duration?:number | null;
-  outcome:{label:string; tone:string}; recording?:{src:string; download:string};
+  outcome:{title?:string;label:string; tone:string}; recording?:{src:string; download:string};
   turns?:{role:string; text:string; at?:string}[]; transcript?:string;
 };
 
@@ -72,7 +72,7 @@ export function ReadyHistory({integration,filters,refresh,load,details,extraFilt
         <tbody>{current.calls.map(call=><tr key={call.id}>
           <td><HistoryIdentity call={call} /></td>
           <td>{call.campaign || "Unassigned"}</td><td>{formatDuration(call.duration) ?? "Not recorded"}</td>
-          <td><span className={styles.outcomeBadge} data-outcome={call.outcome.tone}>{call.outcome.label}</span></td>
+          <td><span title={call.outcome.title} className={styles.outcomeBadge} data-outcome={call.outcome.tone}>{call.outcome.label}</span></td>
           <td><button className="admin-outline" aria-haspopup="dialog" onClick={()=>{setLoadedDetail(undefined);setSelected(call);}}>View Details</button></td>
         </tr>)}</tbody>
       </table></div>}

@@ -1,4 +1,5 @@
 import { sipDiagnosticSilence, sipOpeningStage, sipAudioCacheRevision, sipHybridReply, sipHybridEnabled, sipSafeSpeech, sipMessages, sipQuestionProgress, sipProgressSpeech, isUnifiedSip, isPlainSip, isExpandedQaiserSip, sipOpeningPitch, sipPlainGreeting, hasSipNativeHandoff, isOfficeCerebrasSip, sipMandatoryScript, sipCerebrasKey } from "../qaiser-gateway/campaign-scripts.cjs";
+import * as scriptSpeech from "../qaiser-gateway/office/script-speech.cjs";
 import * as naturalTurn from "../qaiser-gateway/office/natural-turn.cjs";
 import * as bots from "../qaiser-gateway/office/bots.cjs";
 import { officeContext, isOfficeBots, isOfficeDiagnosticSip } from "../qaiser-gateway/campaign-scripts.cjs";
@@ -28,7 +29,7 @@ import { explicitlyEndsCall, isDirectedAbuse, isHarassment, conductDecision, dec
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
 import { streamAgentReply as streamReply } from "./agent-test-stream.ts";
 // @ts-ignore -- Explicit current TS voice source; no change to tsconfig or other routes.
-import { inspectSpeechWav, recognizeSpeechWav } from "./agent-test-audio.ts";
+import { inspectSpeechWav, recognizeSpeechWav, speechRetryWav } from "./agent-test-audio.ts";
 import { createHash } from "node:crypto";
 import {
   conversationProgress,
@@ -99,11 +100,12 @@ export async function handleTestSession(
       let confidence: number | undefined;
       let parakeetMs = 0;
       let parakeetQueueMs: number | undefined;
+      const sip = owner.startsWith("vici-sip-");
       let recognitionFailures = 0;
       const text = await recognizeSpeechWav(bytes, async (audio) => {
         const form = new FormData();
         form.append("audio", audio, "speech.wav");
-        const response = await engine(8766, "/transcribe", {
+        const send = () => engine(8766, "/transcribe", {
           method: "POST",
           body: form,
           ...(process.env.SHAHVEX_QAISER_STT_PORT && owner.startsWith("vici-sip-") &&
@@ -111,7 +113,28 @@ export async function handleTestSession(
             { headers: { "x-shahvex-stt-confirmation": "1" } }),
           signal: AbortSignal.any([request.signal, AbortSignal.timeout(3000)]),
         });
-        if (telephony && response.status >= 500 && recognitionFailures++ === 0) {
+        let response: Response;
+        try {
+          response = await send();
+        } catch (error) {
+          // Retry a transport failure only while this utterance is still current.
+          if (!sip || request.signal.aborted || !(error instanceof TypeError) || recognitionFailures++) throw error;
+          await new Promise(resolve => setTimeout(resolve, 60));
+          request.signal.throwIfAborted();
+          response = await send();
+        }
+        if (sip && [502,503,504].includes(response.status) && recognitionFailures === 0) {
+          recognitionFailures++;
+          await response.body?.cancel();
+          await new Promise(resolve => setTimeout(resolve, 80));
+          request.signal.throwIfAborted();
+          // Preserve speech samples, adding quiet margins for short clips on retry.
+          if (wav.durationMs < 1000 && audio.size === bytes.length) {
+            form.set("audio", speechRetryWav(bytes), "speech.wav");
+          }
+          response = await send();
+        }
+        if (!sip && telephony && response.status >= 500 && recognitionFailures++ === 0) {
           await response.body?.cancel();
           return "";
         }
@@ -612,10 +635,10 @@ export async function handleTestSession(
                     await send({type:"user",text});
                   }
                   const interrupted = Boolean(body.interruptedHandoff);
-                  const aside=naturalTurn.intent(progress,text);
+                  const aside=progress.linear?undefined:naturalTurn.intent(progress,text);
                   let branch:number|undefined;
                   let classified=false;
-                  if(!aside && !bots.handoff.requested(text) && !bots.handoff.abusive(text) && progress.script.sectionDialogue && !interrupted && !body.unclearSpeech && !body.handoffFailed){
+                  if(!progress.linear && !aside && !bots.handoff.requested(text) && !bots.handoff.abusive(text) && progress.script.sectionDialogue && !interrupted && !body.unclearSpeech && !body.handoffFailed){
                     const match=bots.branchRequest(progress,text,AbortSignal.any([abort.signal,AbortSignal.timeout(1400)]),owner);
                     const key=match&&sipCerebrasKey(owner);
                     if(match&&key)try{
@@ -624,26 +647,31 @@ export async function handleTestSession(
                       if(response.ok)branch=JSON.parse((await response.json()).message.content).branch;
                     }catch{if(abort.signal.aborted)return;}
                   }
+                  if(progress.agePromptTurn && body.completedTurnId===progress.agePromptTurn)progress.agePlayed=true;
                   const options={
-                    natural:true,branch,
+                    agePlayed:progress.agePlayed===true,
+                    natural:true,branch,bargeIn:body.bargeIn,
                     available:hasSipNativeHandoff(owner),unclear:body.unclearSpeech===true,
-                    silence:!text&&!body.handoffFailed&&[1,2,3].includes(body.silenceStep)?body.silenceStep:0,
+                    silence:!text&&!body.handoffFailed&&!(progress.script.pitchRules&&body.retryFailedSpeech)&&[1,2,3].includes(body.silenceStep)?body.silenceStep:0,
                     offerPlayed:history.at(-1)?.role==="assistant" &&
                       history.at(-1)?.content.endsWith(progress.script.consent||progress.prompts.consent)===true,
                     failed:body.handoffFailed===true,interrupted,deadline:body.silenceStep===4
                   };
-                  let reply=bots.decide(progress,text,options);
-                  let expression: {filler?:string,before?:string}|undefined;
+                  const replay=!progress.linear&&!options.unclear&&!options.failed&&!interrupted&&!options.deadline&&scriptSpeech.repeatRequest(text);
+                  let reply=replay ? {speech:"",action:"listen",reason:""} : bots.decide(progress,text,options);
+                  let selected:string|undefined;
                   if(reply.action==="aside"&&aside){
                     const turn=naturalTurn.request(progress,text,aside,AbortSignal.any([abort.signal,AbortSignal.timeout(1250)]),owner);
                     const key=sipCerebrasKey(owner);
                     let choice;
-                    if(key&&aside!=="identity"&&(turn.choices.length||aside==="social"))try{
+                    if(key&&turn.choices.length)try{
                       const response=await cerebrasStructuredReply(turn.query,key,recordGroqUsage);
                       if(response.ok)choice=JSON.parse((await response.json()).message.content);
                     }catch{if(abort.signal.aborted)return;}
-                    const approvedFaq=naturalTurn.answer(progress,aside,turn,choice);
-                    if(approvedFaq)expression=choice;
+                    const plan=progress.script;
+                    selected=plan.faq.get(text.toLowerCase().replace(/[?!.,]+$/,"")) ||
+                      (Number.isInteger(choice?.id)&&choice.id>0 ? turn.choices[choice.id-1]?.answer : undefined);
+                    const approvedFaq=selected||(aside==="identity"?plan.identity:plan.fallback)||"";
                     reply=bots.continueAside(progress,text,options,approvedFaq);
                   }else if (reply.action==="faq"&&!classified) {
                     // Only allow an exact approved answer. The model cannot authorize an action.
@@ -655,31 +683,39 @@ export async function handleTestSession(
                         key,recordGroqUsage);
                       if(response.ok) {
                         const choice=JSON.parse((await response.json()).message.content);
-                        reply.speech=progress.script.byId.get(choice.faq)??"";
+                        selected=progress.script.byId.get(choice.faq);
+                        reply.speech=selected??"";
                       }
                     } catch { if(abort.signal.aborted)return; }
                     Object.assign(reply,bots.faqReply(progress,reply.speech));
                   }
                   if(reply.action==="faq")Object.assign(reply,bots.faqReply(progress,""));
                   const transfer=reply.action==="transfer", closing=reply.action==="hangup";
+                  // Native actions are control messages only, never synthesizer input.
+                  if(transfer||closing)reply.speech="";
+                  else reply.speech=scriptSpeech.filter(progress,options.unclear?"":text,reply.speech,selected);
+                  if((progress.mandatoryAge||progress.linear)&&progress.stage==="age"&&reply.speech.includes(progress.script.steps[progress.position].speech)){
+                    progress.agePromptTurn=turnId;
+                    progress.agePlayed=false;
+                  }
                   if(reply.reason==="dnc")await send({type:"dnc-request"});
                   if(reply.action==="clarify"){endOffer=true;await send({type:"end-offer"});}
                   if(transfer){
                     session.transferAnnouncementTurn=turnId;
-                    silentHandoff=progress.bots1 && !reply.speech;
+                    silentHandoff=true;
                     await send({type:"handoff-announcement",announcement:reply.speech,strictRule:reply.speech,
                       immediate:silentHandoff,startHandoffOnAudio:!silentHandoff});
                   }
                   if(closing){progress.stage="ended";session.endedReason=reply.reason==="abusive_language"?"abusive_language":"customer_request";}
                   await send({type:"office-state",revision:progress.revision,position:progress.position,
                     completed:progress.completed,qualifications:progress.qualifications,
+                    verifiedSpeech:body.unclearSpeech===true,agePlayed:progress.agePlayed===true,
                     stage:progress.stage,asked:progress.asked,answers:progress.answers,
                     consent:progress.consent,scriptQualified:progress.scriptQualified,action:reply.action,reason:reply.reason});
                   try {
                     if(reply.speech){
                       const greeting=progress.stage==="hello" && !text && reply.speech===progress.script.start;
-                      const speech=reply.action==="listen"&&text&&!body.unclearSpeech&&!progress.script.steps[progress.position]?.qualifying
-                        ?naturalTurn.delivery(progress,text,reply.speech,expression):reply.speech;
+                      const speech=reply.speech;
                       const playback=liveScriptPlayback(engine,speech,transfer,bots.speed,true);
                       await timing(reply.action==="faq"?"hybrid-dynamic":"hybrid-scripted");
                       await streamReply({...playback,cacheRevision:sipAudioCacheRevision(owner,greeting?playback.cacheRevision+":warm-v1":playback.cacheRevision),
@@ -687,7 +723,7 @@ export async function handleTestSession(
                         messages:[],voice:"lauren",signal:abort.signal,send,timing,onText:value=>{answer=value;}});
                     }
                   } finally {
-                    if(closing&&!abort.signal.aborted)await send({type:"end_call",immediate:reply.reason==="abusive_language",reason:reply.reason==="dnc"?"customer_request":reply.reason,delayMs:0});
+                    if(closing&&!abort.signal.aborted)await send({type:"end_call",immediate:true,reason:reply.reason==="dnc"?"customer_request":reply.reason,delayMs:0});
                   }
                   await send({type:"done"});
                   return;
@@ -2301,7 +2337,15 @@ export async function handleTestSession(
         "X-Shahvex-Flow-Revision": FLOW_REVISION,
       },
     });
-  } catch {
+  } catch (error) {
+    if (action === "listen" && owner.startsWith("vici-sip-")) {
+      if (request.signal.aborted) {
+        const timedOut = request.signal.reason?.name === "TimeoutError";
+        return json({error: timedOut ? "Recognition deadline" : "Recognition cancelled"}, timedOut ? 504 : 499);
+      }
+      if (error instanceof Error && error.name === "TimeoutError") return json({error:"Recognition deadline"},504);
+      console.warn("SIP recognition failure", error instanceof TypeError ? "transport" : "processing");
+    }
     return json(
       {
         error:

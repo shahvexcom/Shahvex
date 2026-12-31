@@ -99,3 +99,21 @@ test('script-based handoff requires a completed qualification and cannot overrid
   assert.equal(commands.length,0);
  }
 });
+
+test('customer media loss during native checks vetoes transfer even with INCALL status',async()=>{
+ for(const reason of ['customer_media_closed','customer_media_missing','customer_media_quiet']){
+  const {call,commands,handoff}=fixture();
+  let now=0;
+  const media=require('../qaiser-gateway/office/transfer-media.cjs').transferMedia({readable:true},()=>now);
+  call.transferBlocked=media.blocked;
+  media.observe(0x10,Buffer.alloc(320,2));
+  assert.equal(media.blocked(),null);
+  const pending=handoff(call,'turn');
+  now=3100;
+  if(reason==='customer_media_closed')media.observe(0,Buffer.alloc(0));
+  else media.observe(0x10,Buffer.alloc(reason==='customer_media_missing'?0:320));
+  assert.equal((await pending).transferRejected,true);
+  assert.equal(commands.length,0);
+  assert.ok(call.history.nativeActions.some(e=>e.phase===reason));
+ }
+});

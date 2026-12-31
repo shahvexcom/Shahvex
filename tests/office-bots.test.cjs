@@ -177,12 +177,26 @@ test('qualification and separate agreement in one turn transfer exactly once',()
  assert.notEqual(run(...base,'No, please transfer me.').last.action,'transfer');
  assert.notEqual(run(...base,'Maybe, please transfer me.').last.action,'transfer');
 });
+test('BOTS1 requires age after a different qualification',()=>{
+ for(const input of ['yes','no']){
+  const s=state({},source,{campaign:'BOTS1'});
+  for(const text of ['','hello','fine'])decide(s,text,{available:true});
+  assert.equal(s.stage,'rebate');
+  const out=decide(s,input,{available:true});
+  assert.equal(out.action,'listen');assert.equal(out.speech,s.script.age);
+  assert.equal(s.answers.rebate,input);assert.equal(s.asked.age,1);
+  assert.equal(decide(s,'yes',{available:true}).action,'transfer');
+ }
+});
 function botsAge(campaign='BOTS'){
- const s=state({},source,{campaign});
+ const s=state({},campaign==='BOTS1'?source.replace('“Do you get a rebate?” ',''):source,{campaign});
  const step=(text,options)=>decide(s,text,{available:true,...options});
  step('');step('Hello');
- assert.equal(step('fine').speech,s.script.rebate);
- assert.equal(step('no').speech,s.script.age);
+ if(campaign==='BOTS1')assert.equal(step('fine').speech,s.script.age);
+ else{
+   assert.equal(step('fine').speech,s.script.rebate);
+   assert.equal(step('no').speech,s.script.age);
+ }
  assert.equal(s.asked.consent,undefined);
  return {s,step};
 }
@@ -256,10 +270,70 @@ test('BOTS1 silently routes either age answer once and preserves refusals',()=>{
   assert.equal(s.scriptQualified,true);
   assert.equal(step(answer).action,'ignore');
  }
- for(const answer of ['maybe','no thanks',"don't transfer me",'stop calling']){
+ for(const answer of ['no thanks',"don't transfer me",'stop calling']){
   assert.notEqual(botsAge('BOTS1').step(answer,{natural:true}).action,'transfer');
  }
  assert.notEqual(botsAge('BOTS1').step('no',{available:false}).action,'transfer');
  assert.notEqual(botsAge('BOTS2').step('no').action,'transfer');
  assert.ok(botsAge('BOTS2').step('yes').speech);
+});
+
+test('BOTS1 conversational age replies without replay after unclear speech',async()=>{
+ for(const [input,answer] of [["No, ma'am, I'm not.",'no'],["No I'm not",'no'],['Oh yeah.','yes'],["I I certainly am, ma'am.",'yes'],['Yes ma’am','yes'],['Nope','no'],['I am','yes']]){
+   const {s,step}=botsAge('BOTS1');
+   const retry=step('',{unclear:true,natural:true});
+   assert.equal(retry.action,'listen');
+   assert.equal(retry.speech,'');
+   const result=step(input,{natural:true});
+   assert.equal(result.action,'transfer',input);
+   assert.equal(result.speech,'');
+   assert.equal(s.answers.age,answer);
+   const check=second=>recover({bots1Age:true,heard:{text:input,confidence:.01},metrics:{dbfs:-25,voicedMs:840,durationMs:1400},
+     pcm:Buffer.alloc(32000),signal:new AbortController().signal,report(){},retry:async()=>({text:second,confidence:.01})},()=>async()=>1);
+   assert.equal(await check(answer),true,input);
+   assert.equal(await check(answer==='yes'?'no':'yes'),false);
+ }
+ for(const input of ['No thanks','No, you can’t ask','Yes but do not transfer me','stop calling']){
+   assert.notEqual(botsAge('BOTS1').step(input,{natural:true}).action,'transfer',input);
+ }
+});
+
+test('BOTS1 uses the age transfer rule in a prose pitch instead of playing quoted FAQ examples',()=>{
+ const longScript=`PITCH:
+How are you doing today?
+May I share some information?
+Reply: "No problem at all."
+Are you between the ages of 45 and 85?
+If the customer says yes, or no, transfer the call to a given destination.
+DISCLOSURE:
+"Example response."
+"How much would you like to spend?"
+QUALIFICATIONS:
+Question 1:
+"Are you between the ages of 45 and 85?"
+If the customer says NO Or Yes: Just Transfer the call immediately.`;
+ for(const input of ['yes','no']){
+   const s=state({},longScript,{campaign:'BOTS1'});
+   const step=text=>decide(s,text,{natural:true,available:true});
+   assert.equal(step('').speech,'Hello');
+   assert.equal(step('hello').speech,'How are you doing today?');
+   assert.equal(step('fine').speech,'May I share some information?');
+   assert.equal(step('okay').speech,'Are you between the ages of 45 and 85?');
+   const result=step(input);
+   assert.equal(result.action,'transfer');
+   assert.equal(result.speech,'');
+   assert.equal(s.answers.age,input);
+ }
+ assert.equal(state({},longScript,{campaign:'BOTS2'}).script.allowTransfer,false);
+});
+test('BOTS2 off takes the full script before transfer even with an early transfer restriction',()=>{
+ const s=state({},source+'\nOnly transfer after asking all questions.',{campaign:'BOTS2',faqInterruptions:false});
+ const step=text=>decide(s,text,{available:true,natural:true});
+ assert.equal(s.script.requireQualifiedRequest,true);
+ step('');step('hello');
+ assert.equal(step('transfer me').speech,s.script.rebate);
+ assert.equal(step('maybe').speech,s.script.age);
+ assert.equal(step('no').action,'transfer');
+ assert.deepEqual(s.completed,['intro','rebate','age']);
+ assert.equal(s.qualifications.age,'UNKNOWN');
 });

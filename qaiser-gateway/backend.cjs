@@ -224,10 +224,13 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
   const dashboardNonces = new Map();
   const control = http.createServer({ requestTimeout: 2500 }, async (req, res) => {
     let stage='signature';
+    const receivedAt=Date.now();
     const trace=config.connection==='diagnostic-sip' && req.url==='/admit';
     const officeTrace=officeDiagnosticPreAnswer && req.url==='/admit';
     const respond = (status, body = {}) => {
       if(trace)console.info('diagnostic admission',stage,status,body.session??'');
+      if(office&&shared&&req.url==='/admit')
+        console.info('Office gate',stage,status,Date.now()-receivedAt,'ms',sessions.size,'active');
       if(officeTrace)console.info('Office test admission',stage,status);
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(body));
@@ -244,8 +247,11 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
         const state=reservations.has(agent.destination)?'BUSY':status(agent,live);
         return respond(200,{[agent.destination]:state==='ERROR'?'UNAVAILABLE':state});
       }
-      return respond(200, Object.fromEntries(registeredProfiles().map(agent => {
-        const state = status(agent);
+      const profiles=registeredProfiles();
+      const presence=office&&shared&&callingAdapter.nativeStatuses
+        ? await callingAdapter.nativeStatuses(profiles).catch(()=>new Map()) : undefined;
+      return respond(200, Object.fromEntries(profiles.map(agent => {
+        const state = reservations.has(agent.destination)?'BUSY':status(agent,presence?.get(agent.id));
         return [agent.destination, state === 'ERROR' || (state === 'READY' && sessions.size >= currentLimit())
           ? 'UNAVAILABLE' : state];
       })));
@@ -270,13 +276,20 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
       const data = JSON.parse(raw);
       const now = Date.now();
       if (!Number.isInteger(data.timestamp) || Math.abs(now / 1000 - data.timestamp) > 15) return respond(400);
+      if (office && shared && req.url==='/admit') {
+        // Cover binding lookup as well as identity verification. Keep the
+        // server deadline inside the AGI client's 4s/16s deadlines.
+        res.setTimeout(data.preAnswer===true ? 3750 : 15300);
+      }
       if (manage) {
         for (const [nonce, expires] of dashboardNonces) if (expires <= now) dashboardNonces.delete(nonce);
         if (typeof data.nonce !== 'string' || !/^[a-f0-9-]{36}$/.test(data.nonce) || dashboardNonces.has(data.nonce)) return respond(409);
         if (dashboardNonces.size >= 4096) return respond(503);
         dashboardNonces.set(data.nonce, now + 31000);
         await refreshAssignments();
-        const result = await dashboard(data, res);
+        const presence = data.action === "status" && shared && office && callingAdapter?.nativeStatuses
+          ? await callingAdapter.nativeStatuses(registeredProfiles()).catch(() => new Map()) : undefined;
+        const result = await dashboard(data, res, presence);
         if(result?.body && data.action==='status' && shared && office){
           result.body.healthy=healthy&&!stopping&&Date.now()<healthyUntil;
           result.body.intakeEnabled=process.env.SHAHVEX_SIP_ALLOW_INTAKE==='1';
@@ -330,12 +343,16 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
         const preAnswer = data.preAnswer === true &&
           (trace || (office && shared));
         if (office && data.preAnswer === true && !preAnswer) return respond(403);
-        if (office && shared && !preAnswer) res.setTimeout(11000);
+        // Start the scoped assignment read during identity verification. A lease
+        // still locks and validates the exact live assignment before admission.
+        const assignmentsReady=office&&shared&&!preAnswer&&dynamic
+          ? refreshAssignments().then(()=>true,()=>false) : undefined;
         let remote = data.remote;
         if(shared && (!metadata.nativeCallId || (!metadata.remote && !officeLookup) || !metadata.leadId))return respond(403);
         if ((expandedManifest || shared) && resolveNativeRemote) {
-          try { remote = await resolveNativeRemote({ metadata, campaign:data.campaign, binding:bindingScope, preAnswer }); }
+          try { remote = await resolveNativeRemote({ metadata, campaign:data.campaign, binding:bindingScope, preAnswer, valid:()=>!res.destroyed&&!stopping }); }
           catch { return respond(503); }
+          if (office && shared && res.destroyed) {stage='peer_closed';return respond(499);}
           if (!remote || (data.remote && data.remote !== remote)) return respond(403);
           metadata.remote = remote;
         }
@@ -355,9 +372,11 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
         if (callingAdapter) {
           stage='assignment';
           const route = { connection: bindingScope.connection, extension: data.destination, campaign };
-          await refreshAssignments();
+          if(assignmentsReady){if(!await assignmentsReady)return respond(503);}
+          else await refreshAssignments();
           const candidates=dynamic ? callingAdapter.transportCandidates(route.connection,route.extension).map(effectiveRow)
             .filter(row=>row.campaign===campaign && row.remote===remote) : callingAdapter.candidates(route);
+          if(office&&shared&&res.destroyed){stage='peer_closed';return respond(499);}
           for (const row of candidates) {
             if (!row.enabled || (cerebrasPilot && row.remote!=='78601') || (!dynamic && ((office && (row.remote !== data.remote || (officePilot && row.remote !== '78601'))) ||
                 (!office && row.reservation !== '9030'))) || !eligibleReservation(pool, row, dynamic) || reservations.has(row.reservation)) continue;
@@ -379,6 +398,8 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
                 revision: binding.revision, compiled };
               break;
              } catch (error) {
+              if(office&&shared)console.info('Office reservation failure',
+                ['Capacity or verified binding unavailable','No compatible active SIP campaign assignment.','Unavailable publication or profile'].includes(error.message)?error.message:error.name);
               if(trace)console.info('diagnostic reservation failure',['Test mapping unavailable','Test revision changed'].includes(error.message)?error.message:error.name);
               binding?.release();
               binding=undefined;
@@ -431,7 +452,16 @@ function createBackend({ config, key, runtime, configFile, dashboardKey, calling
             binding?.release();
             return respond(503);
           }
-          if(stopping||!healthy||Date.now()>=healthyUntil||res.destroyed||sessions.size>=currentLimit()||reservations.has(agent.destination)||
+          if(office&&shared){
+            if(res.destroyed)stage='peer_closed';
+            else if(stopping||!healthy||Date.now()>=healthyUntil)stage='health_changed';
+            else if(sessions.size>=currentLimit())stage='capacity_changed';
+            else if(reservations.has(agent.destination))stage='slot_busy';
+            if(stage!=='credential'){
+              binding?.release();
+              return respond(res.destroyed?499:503);
+            }
+          }else if(stopping||!healthy||Date.now()>=healthyUntil||res.destroyed||sessions.size>=currentLimit()||reservations.has(agent.destination)||
              (expandedManifest && (!readyProfiles.has(agent.id) || (!syncNative && !assignments.get(agent.destination)?.enabled)))){
             binding?.release();
             return respond(503);

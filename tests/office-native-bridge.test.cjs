@@ -32,7 +32,9 @@ for(const [transfer,silent] of [[true,false],[false,false],[true,true]])test('Of
  socket=net.connect(a.audio.address().port,'127.0.0.1');
  const frames=[];
  socket.on('data',d=>{received+=d.length;if(silent)frames.push(d);});
- socket.write(packet(1,Buffer.from(token.replaceAll('-',''),'hex')));
+ // Include customer PCM in the first TCP chunk, before asynchronous registration.
+ socket.write(Buffer.concat([packet(1,Buffer.from(token.replaceAll('-',''),'hex')),
+   packet(0x10,Buffer.alloc(960,2))]));
  for(let i=0;i<100&&sessions.size;i++)await wait(50);
  assert.equal(commands.length,1);
  assert.equal(commands[0].stage,transfer?'INGROUPTRANSFER':'HANGUP');

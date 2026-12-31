@@ -54,13 +54,21 @@ function ageRangeQuestion(value){
  const t=normalize(value||'');
  return /\b(?:are you|is your age) (?:between|from) (?:the ages of )?\d{1,3} (?:and|to) \d{1,3}(?: years old)?$/.test(t);
 }
-async function recover({heard,metrics,pcm,retry,signal,report,question},create){
+// Only complete replies to the BOTS1 age question. Never strip refusal clauses.
+function ageReply(value){
+  const t=canonical(value||'').replace(/^(?:(?:oh|uh|um|well|huh) )+/,'')
+    .replace(/\b(?:ma'am|maam|sir)\b/g,'').replace(/\s+/g,' ').trim();
+  if(/^(?:(?:yes|yeah|ya|yep|yup)(?: (?:i am|i do|i'm))?|(?:i )?i (?:certainly |sure |definitely )?am|correct|that's right|uh huh)$/.test(t))return 'yes';
+  if(/^(?:(?:no|nope|nah)(?: (?:i am not|i'm not|im not|i don't))?|i am not|i'm not|im not)$/.test(t))return 'no';
+}
+async function recover({heard,metrics,pcm,retry,signal,report,question,bots1Age},create){
   if(!heard?.text||!valid(heard.confidence)||signal.aborted)return false;
   const text=canonical(heard.text);
   const age=/^(?:yes |no )?(?:i am |i'm |my age is )?(?:[1-9]\d?|1[01]\d|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?: (?:one|two|three|four|five|six|seven|eight|nine))?)(?: years old)?$/.test(text);
   // A longer voiced span can include background noise around a short reply.
   // Require an isolated loud tail and matching decodes for age screening.
-  const rangeReply=!heard.text.includes('?')&&ageRangeQuestion(question)&&/^(?:yeah|ya|yes|yep)$/.test(text)&&
+  const answer=bots1Age&&ageReply(heard.text);
+  const rangeReply=answer ? metrics.voicedMs<=2200 : !heard.text.includes('?')&&ageRangeQuestion(question)&&/^(?:yeah|ya|yes|yep)$/.test(text)&&
     metrics.dbfs>=-26&&metrics.voicedMs>=160&&metrics.voicedMs<=2000;
   const short=rangeReply||/^(?:yes i am|no i'm not|yes please|please do|go ahead|hello|hey hello|hi hello|hi|hey|speaking|(?:how|what) about (?:you|yourself)|how are you(?: doing)?(?: today)?|sure|yes|no|okay|ok|yeah|nope|yep)$/.test(text);
   const wellbeing=/^(?:(?:oh|uh|um|well|yeah|yes) )*(?:(?:i am|i'm|im) )?(?:good|great|fine|doing well|pretty good)(?: thank you| thanks)?(?: and)?(?: how about you| what about you| how are you| you)?$/.test(text);
@@ -87,7 +95,9 @@ async function recover({heard,metrics,pcm,retry,signal,report,question},create){
   if(short&&!signal.aborted&&second&&!second.text?.trim())second=await retry(100);
   if(handoff&&(!second?.text||canonical(second.text)!==text))return false;
   if(rangeReply){
-    if(signal.aborted||!valid(second?.confidence)||second.text?.includes('?')||!/^(?:yes|yeah|ya|yep)$/.test(normalize(second.text||'')))return false;
+    if(answer){
+      if(signal.aborted||!valid(second?.confidence)||ageReply(second.text)!==answer)return false;
+    }else if(signal.aborted||!valid(second?.confidence)||second.text?.includes('?')||!/^(?:yes|yeah|ya|yep)$/.test(normalize(second.text||'')))return false;
     report('confirmed',{retryConfidence:second.confidence,officeConsensus:true});
     return true;
   }
@@ -103,4 +113,11 @@ function endpoint(voiceMs,preview){
   if(voiceMs>900)return 400;
   return /^(hello|hi|hey|yes|yeah|speaking|how are you|no|okay|ok|sure)$/.test(normalize(preview||''))?260:340;
 }
-module.exports={socialQuestion,sameGreeting,recognitionAudio,clarificationAudio,reciprocalGreeting,recover,endpoint,directStop};
+function declinesConversation(value){
+ const t=canonical(value||'');
+ if(/^(?:are you|what if|do you|why|how|can you tell me)\b/.test(t))return false;
+ if(/\b(?:he|she|they|someone|i) (?:said|asked|told|heard)\b/.test(t))return false;
+ return /\b(?:mind (?:your|ur|yo) (?:own )?(?:damn )?(?:business|bizness)|none of (?:your|ur) (?:damn )?(?:business|concern)|not (?:any of )?your business|leave me alone|go away|lose my number|wrong number|not interested|(?:don't|dont|do not) (?:want (?:it|this|anything|to (?:talk|speak|continue|answer|discuss))|call back|bother me)|(?:won't|will not|refuse to|rather not) (?:answer|tell you|share|discuss)|(?:stop|quit) (?:asking|bothering me)|(?:that's|that is) (?:private|personal) information)\b/.test(t)||
+ /^(?:no )?(?:thanks but no thanks|no thanks|no thank you|not for me|i'm good thanks|please stop|hang up|end the call|disconnect)(?: please)?$/.test(t);
+}
+module.exports={declinesConversation,ageReply,socialQuestion,sameGreeting,recognitionAudio,clarificationAudio,reciprocalGreeting,recover,endpoint,directStop};

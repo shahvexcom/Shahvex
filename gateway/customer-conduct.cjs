@@ -20,8 +20,10 @@ function isDirectedAbuse(customer) {
 }
 function isQaiserAbuse(customer) {
   const text = normalize(customer);
-  return isDirectedAbuse(text) || isHarassment(text) ||
-    /\b(?:penis(?:es)?|hairy(?:\s+|-)bush|bras?|fuck(?:s|ed|ing)?|shit(?:ty)?|bitch(?:es)?|assholes?|motherfuckers?|dickheads?|douchebags?|bastards?|whore(?:s)?|slut(?:s)?|cunts?|jackass(?:es)?|dumbass(?:es)?|idiots?|morons?)\b/i.test(text);
+  if (isDirectedAbuse(text) || isHarassment(text)) return true;
+  // A caller reporting what someone called them is not addressing the bot.
+  if (/^(?:he|she|they|someone|the caller) called me (?:an? )?\w+[.!?]*$/i.test(text)) return false;
+  return /\b(?:penis(?:es)?|hairy(?:\s+|-)bush|bras?|fuck(?:s|ed|ing)?|shit(?:ty)?|bitch(?:es)?|assholes?|motherfuckers?|dickheads?|douchebags?|bastards?|whore(?:s)?|slut(?:s)?|cunts?|jackass(?:es)?|dumbass(?:es)?|idiots?|morons?)\b/i.test(text);
 }
 function isHarassment(customer) {
   const text = normalize(customer);

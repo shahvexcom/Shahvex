@@ -89,9 +89,19 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
     }));
   }
 
+  // Keep terminal events attached to their original call while VICIdial
+  // publishes history, without occupying a live agent for read-only polling.
+  const finalizing = new Map();
   async function release(call, reason) {
     if (call.closing) return call.closing;
     call.mediaEndedAt = new Date().toISOString();
+    let freed = false;
+    function freeSlot() {
+      if (freed) return;
+      freed = true;
+      unpin(`vici-sip-${call.token}`);
+      finish(call);
+    }
     call.closing = (async () => {
       clearTimeout(call.expiration);
       try {
@@ -102,6 +112,19 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
       } finally {
         try {
           if (call.history) {
+            if (officeControl && call.hangupTask && !call.transferTask && call.nativeCompletion) {
+              // Wait for the command, never release on an in-flight or ambiguous write.
+              await call.hangupTask.catch(()=>{});
+              const accepted = call.history.nativeActions?.some(e=>e.stage==='HANGUP' && e.phase==='accepted');
+              if (accepted && sessions.get(call.token)===call) {
+                call.history.endedAt = call.mediaEndedAt;
+                call.history.durationSeconds = Math.round((Date.parse(call.mediaEndedAt)-Date.parse(call.history.startedAt))/1000);
+                call.history.endReason ||= 'hangup_unconfirmed';
+                persist(call);
+                finalizing.set(call.token,call);
+                freeSlot();
+              }
+            }
             if(call.nativeCompletion)await call.nativeCompletion.catch(()=>{call.history.endReason='native_unconfirmed';});
             call.history.endedAt = call.mediaEndedAt || new Date().toISOString();
             call.history.durationSeconds = Math.round((Date.parse(call.history.endedAt) - Date.parse(call.history.startedAt)) / 1000);
@@ -119,8 +142,8 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
             }
           }
         } finally {
-          unpin(`vici-sip-${call.token}`);
-          finish(call);
+          finalizing.delete(call.token);
+          freeSlot();
         }
       }
     })();
@@ -255,9 +278,9 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
     if (['heartbeat', 'maintenance', 'retry-sync'].includes(event.action)) return json(200);
     const token = event.callId;
     if (!uuid.test(token || '') && event.action !== 'connected') return json(404);
-    const call = event.action === 'connected'
-      ? sessions.get(event.audioUuid) : sessions.get(token);
     const terminal = ['ended', 'recover', 'recording'].includes(event.action);
+    const call = event.action === 'connected'
+      ? sessions.get(event.audioUuid) : sessions.get(token) ?? (terminal ? finalizing.get(token) : undefined);
     if (terminal && !call) {
       if (!fs.existsSync(historyPath(token))) return json(200, { ended: true });
       const history = JSON.parse(fs.readFileSync(historyPath(token), 'utf8'));
@@ -292,7 +315,8 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
       }
       case 'hangup':
         if(officeControl&&call.history){
-          call.history.hangupRequested??={at:new Date().toISOString(),reason:event.endInitiation?.reason||'ai_hangup'};
+          call.history.hangupRequested??={at:new Date().toISOString(),reason:event.endInitiation?.reason||'ai_hangup',
+            ...(['ringback','dial_tone','busy','fax','greeting_beep','no_opening_reply','no_outcome_deadline','repeated_unclear_audio','language_barrier'].includes(event.endInitiation?.evidence)?{evidence:event.endInitiation.evidence}:{})};
           const result=await nativeHandoff.hangup(call);
           // Acknowledge local detach independently of the verified native disposition.
           return json(200,{...result,detachOffice:true});
@@ -322,6 +346,7 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
         if (!call.voiceSession || call.closing) return json(409);
         const body = event.audio ? Buffer.from(event.audio, 'base64') : JSON.stringify({
           text: event.text || '', opening: event.opening === true, silenceOpening: event.silenceOpening === true,
+          bargeIn: call.compiled?.faqInterruptions ? event.bargeIn : undefined,
           unclearSpeech: event.unclearSpeech, interruptedHandoff: event.interruptedHandoff,
           retryFailedSpeech: event.retryFailedSpeech, silenceStep: event.silenceStep,
           completedTurnId: event.completedTurnId,
@@ -390,6 +415,7 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
       const agent = call?.agent;
       if (!agent) return undefined;
       const profile = configureMediaProfile(agent.media);
+      const plan=call.compiled?.officeBots?require('./office/bots.cjs').campaignPlan(call.compiled.mandatory,agent.campaignId,agent.connectionId,call.compiled.faqInterruptions):undefined;
       const awaitingOpeningReply = () => (connectionId === 'qaiser-sip' || call.compiled?.officeBots) && call.compiled?.plain === true &&
         !call.history?.transcript.some(turn => turn.role === 'user');
       return {
@@ -397,26 +423,39 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
         diagnosticSilence: connectionId === "diagnostic-sip" || call.compiled?.officeDiagnostic === true,
         officeDiagnostic: call.compiled?.officeDiagnostic === true,
         officeBots:call.compiled?.officeBots===true,
+        guardStalledCall:officeControl && agent.campaignId==='BOTS2',
         faqInterruptions:call.compiled?.faqInterruptions===true,
-        silenceWaits:call.compiled?.officeBots?require('./office/script-plan.cjs').compile(call.compiled.mandatory).waits:undefined,
+        scriptOpeningCheck:Boolean(plan?.pitchRules),
+        bots2HearingCheck:officeControl && agent.campaignId==='BOTS2' &&
+          call.compiled?.officeBots===true && call.compiled.faqInterruptions===false,
+        silenceWaits:plan?.pitchRules?[6,...plan.waits.slice(1)]:plan?.waits,
         ...(call.compiled?.officeBots && {
           recognitionAudio:require('./office/listening.cjs').recognitionAudio,
           clarificationAudio:require('./office/listening.cjs').clarificationAudio,
           speechEndpoint:require('./office/listening.cjs').endpoint,
+          declinesConversation:require('./office/listening.cjs').declinesConversation,
+          replyPauseMs:3200,
           directStop:require('./office/listening.cjs').directStop}),
         allowEngagedScriptOverrun: connectionId === "office-sip",
         startHandoffOnAudio,
-        qaiserImmediateAbuse: connectionId === "qaiser-sip" && syncNative,
+        uninterruptedScript: call.compiled?.officeBots===true&&require('./office/bots.cjs').uninterrupted(agent.campaignId,call.compiled.faqInterruptions),
+        bots1AbuseHangup: call.compiled?.officeBots === true && agent.campaignId === "BOTS1",
+        qaiserImmediateAbuse: (connectionId === "qaiser-sip" && syncNative) || Boolean(plan?.pitchRules),
         ...(syncNative && {queuedSynthesisWaitMs:26000}),
         earlyRecognition: Boolean(call.compiled?.officeBots) || connectionId === 'qaiser-sip' && recognitionPort !== 8766 &&
           process.env.SHAHVEX_QAISER_EARLY_STT === '1',
-        ...(call.compiled?.officeCerebras && {immediateCallerHangup:true}),
+        ...(call.compiled?.officeCerebras && {immediateCallerHangup:!plan?.pitchRules}),
         acceptTestTranscript: connectionId === 'qaiser-sip' && call.compiled?.plain === true &&
           agent.remoteAgent === process.env.SHAHVEX_SIP_TEST_TRANSCRIPT_USER,
         awaitingOpeningReply,
         interruptionMs: agent.interruptionMs, interruptionWords: agent.interruptionWords,
         initialSpeechTimeoutMs: profile.initialSpeechSeconds ? profile.initialSpeechSeconds * 1000 : undefined,
         playback: profile.playbackGainDb ? pcm => applyPlaybackGain(pcm, profile.playbackGainDb) : undefined,
+        recoverOpening: plan?.pitchRules && scorer && require('./office/bots.cjs').isQaiser204(agent.campaignId,agent.connectionId)
+          ? async (pcm, strongVoice, offset) => {
+              const {create}=await scorer;
+              return Boolean(create && await hasIndependentSpeech(pcm,create(),strongVoice?4:5,offset));
+            } : undefined,
         clarifySpeech: (call.compiled?.officeBots || connectionId === 'qaiser-sip' && call.compiled?.unclearSpeechPrompt) && scorer ? async pcm => {
           const { create } = await scorer;
           return Boolean(create && await hasIndependentSpeech(pcm, create()));
@@ -426,7 +465,9 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
           if (!create) { input.report('silero_unavailable'); return false; }
           if(call.compiled?.officeBots){
             const listening=require('./office/listening.cjs');
-            if(await listening.recover(input,create))return true;
+            const bots1Age=require('./office/bots.cjs').usesPitchFlow(agent.campaignId,agent.connectionId)&&input.ageTurn;
+            if(await listening.recover({...input,bots1Age},create))return true;
+            if(bots1Age&&listening.ageReply(input.heard?.text))return false;
             if(input.directStop)return false;
           }
           return corroborate(input, create, profile.minimumConfidence, awaitingOpeningReply(),
@@ -434,9 +475,11 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
         } : undefined,
       };
     },
-    resolveRegistration(token) {
+    createMediaObserver: officeControl ? require('./office/transfer-media.cjs').transferMedia : undefined,
+    resolveRegistration(token, _signal, _connection, media) {
       const call = sessions.get(token);
       if (!call || call.closing || call.claimed) return null;
+      if (officeControl) call.transferBlocked = media.blocked;
       call.claimed = true;
       return {
         uuid: token, audioUuid: token, agentUser: call.agent.remoteAgent || call.agent.id.slice(-4),
@@ -555,6 +598,7 @@ function createProductionAdapter({ shared=false, assignments, capacity, key, run
     async close() {
       for (const socket of sockets) socket.destroy();
       bridge.close();
+      await Promise.allSettled([...finalizing.values()].map(c=>c.closing));
       await new Promise(resolve => audio.close(resolve));
     },
     release,

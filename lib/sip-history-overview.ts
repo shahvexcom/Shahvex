@@ -4,13 +4,14 @@ import { readdir, readFile } from "node:fs/promises";
 import { existsSync, createReadStream } from "node:fs";
 import { dirname, join } from "node:path";
 import { readSipDisplayProfiles, sipDisplayIds } from "./sip-display-profiles";
-import { sipOutcome } from "@/app/controler/groq-agents/ready-outcomes";
+import { readyStats } from "@/app/controler/groq-agents/ready-stats";
+import { sipOutcome, hangupCause } from "@/app/controler/groq-agents/ready-outcomes";
 
 import officeInventory from "../qaiser-gateway/office/inventory.json";
 
 const officeCallId = /^(?:904[0-9]|91[0-9]{2})[a-f0-9]{4}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const qaiserCallId = /^(?:903[0-4]|905[0-9])[a-f0-9]{4}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-type Entry = { dialerId?:string; id:string; agentId:string; campaignId?:string; startedAt:string; endedAt:string; duration?:number; reason?:string };
+type Entry = { dialerId?:string; id:string; agentId:string; campaignId?:string; startedAt:string; endedAt:string; duration?:number; cause?:string; reason?:string };
 
 export function officeSipKeyFile() {
   return process.env.SHAHVEX_OFFICE_SIP_DASHBOARD_KEY_FILE || join(process.cwd(),".data","office-sip-runtime","dashboard.key");
@@ -78,7 +79,7 @@ async function sipHistoryEntries({outcome,search,office,actor}: {outcome:string;
         return {id:record.callId,dialerId:record.dialerId,agentId:record.agentId,startedAt:record.startedAt,endedAt:record.endedAt,
           campaignId:typeof record.campaignId==="string" ? record.campaignId : undefined,
           duration:Number.isFinite(record.durationSeconds) ? record.durationSeconds : undefined,
-          reason:typeof record.endReason==="string" ? record.endReason : undefined} satisfies Entry;
+          cause:hangupCause(record),reason:typeof record.endReason==="string" ? record.endReason : undefined} satisfies Entry;
       } catch { /* Skip incomplete or unreadable records. */ }
     }));
     for (const entry of batch) if (entry) entries.push(entry);
@@ -100,7 +101,7 @@ export async function sipHistoryOverview({page,size,outcome,search,office=false,
     }
   }
   matches.sort((a,b)=>Date.parse(b.startedAt)-Date.parse(a.startedAt) || b.id.localeCompare(a.id));
-  return {calls:matches.slice((page-1)*size,page*size),total:matches.length};
+  return {calls:matches.slice((page-1)*size,page*size),total:matches.length,stats:readyStats(matches)};
 }
 
 // Completed calls remain accessible to the authorized dashboard when a dialer retires.
@@ -137,7 +138,7 @@ export async function archivedSipCall(id:string, recording:boolean, request:Requ
     const {stat}=await import("node:fs/promises");
     const size=item.recordingId===id?(await stat(audio).catch(()=>null))?.size:0;
     if(!recording)return Response.json({id,customerPhone:customerPhone(item),agentId:item.agentId,startedAt:item.startedAt,endedAt:item.endedAt,
-      duration:item.durationSeconds,campaignId:item.campaignId,reason:item.endReason,requests:item.providerRequests??item.groqRequests,
+      duration:item.durationSeconds,campaignId:item.campaignId,cause:hangupCause(item),reason:item.endReason,requests:item.providerRequests??item.groqRequests,
       latency:item.latency??[],recording:!!size&&size>44,transcript:item.transcript??[]},{headers});
     if(!size||size<=44)return null;
     const range=request.headers.get("range");

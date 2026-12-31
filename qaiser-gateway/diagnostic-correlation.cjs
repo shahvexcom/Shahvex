@@ -30,7 +30,7 @@ function classify(body,scope,m,campaign) {
   return r.lead_id===m.leadId&&r.callerid===m.nativeCallId?'matched':'incomplete';
 }
 
-async function correlate({scope,metadata,campaign,read,valid,log,wait=sleep,budget=2200,preAnswer=false,reads=6,readTimeout=budget,inspect=classify}){
+async function correlate({scope,metadata,campaign,read,valid,log,wait=sleep,budget=2200,preAnswer=false,retryTransport=false,reads=6,readTimeout=budget,inspect=classify}){
   const start=performance.now(),elapsed=()=>Math.round(performance.now()-start);
   for(let i=0;i<reads;i++){
     if(!valid()){log('permit_invalid',elapsed());return}
@@ -39,12 +39,23 @@ async function correlate({scope,metadata,campaign,read,valid,log,wait=sleep,budg
     const signal=AbortSignal.timeout(Math.min(remaining,readTimeout));
     let body;
     try{body=await read(campaign,signal)}catch{
+      if(signal.aborted&&elapsed()>=budget-5){log('allocation_timeout',elapsed());return;}
       log('native_read_failed',elapsed());
-      if(!signal.aborted||readTimeout>=budget||elapsed()+120>=budget)return;
+      if((!signal.aborted&&!(retryTransport))||readTimeout>=budget||elapsed()+120>=budget)return;
+      retryTransport=false;
       await wait(100);
       continue;
     }
-    if(signal.aborted||elapsed()>=budget)break;
+    if(elapsed()>=budget)break;
+    // A shared roster request may resolve after this caller's shorter deadline.
+    // Discard that sample and allow a fresh bounded retry.
+    if(signal.aborted){
+      if(!retryTransport||elapsed()+120>=budget)break;
+      retryTransport=false;
+      log('native_read_failed',elapsed());
+      await wait(100);
+      continue;
+    }
     const result=inspect(body,scope,metadata,campaign);
     log(result,elapsed());
     if(result==='matched'||(preAnswer&&result==='queue_matched'))return valid()?metadata.remote:undefined;

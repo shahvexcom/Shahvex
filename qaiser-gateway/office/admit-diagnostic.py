@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -S
 """Open an isolated Office SIP leg after preflight, then request final admission."""
 
 import hashlib
@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import re
 import sys
+import signal
+import syslog
 import time
 
 
@@ -58,7 +60,7 @@ def main():
         data["preAnswer"] = pre_answer
         payload = json.dumps(data).encode()
         signature = hmac.new(key, payload, hashlib.sha256).hexdigest()
-        connection = HTTPConnection("127.0.0.1", 19161, timeout=4 if pre_answer or release else 12)
+        connection = HTTPConnection("127.0.0.1", 19161, timeout=4 if pre_answer or release else 16)
         try:
             connection.request("POST", f"/{path}", body=payload, headers={
                 "Content-Type": "application/json",
@@ -72,15 +74,41 @@ def main():
     if release:
         request()
         return
-    status, _ = request(pre_answer=True)
-    if status != 204 or agi("ANSWER") != "200 result=0":
-        return
-    status, body = request()
-    if status != 201:
-        return
-    session = json.loads(body)["session"]
-    if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session):
-        agi(f"SET VARIABLE SIP_SESSION {session}")
+    # Log the exact handoff stage even if Asterisk hangs up during HTTP.
+    started = time.monotonic()
+    stage, status, pre_ms = "pre", 0, -1
+    def hangup(*_):
+        nonlocal stage
+        stage += "_hangup"
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGHUP, hangup)
+    try:
+        status, _ = request(pre_answer=True)
+        pre_ms = round((time.monotonic() - started) * 1000)
+        if status != 204:
+            return
+        stage = "answer"
+        if agi("ANSWER") != "200 result=0":
+            return
+        stage, status = "post", 0
+        status, body = request()
+        if status != 201:
+            return
+        session = json.loads(body)["session"]
+        if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session):
+            stage = "session"
+            if agi(f"SET VARIABLE SIP_SESSION {session}") == "200 result=1":
+                stage = "assigned"
+    finally:
+        try:
+            native = data["nativeCallId"]
+            if re.fullmatch(r"V[0-9]{1,40}", native):
+                elapsed = round((time.monotonic() - started) * 1000)
+                syslog.openlog("shahvex-admit")
+                syslog.syslog(syslog.LOG_INFO, f"id={native} stage={stage} http={status} pre_ms={pre_ms} total_ms={elapsed}")
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

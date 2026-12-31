@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 import io
+import logging
 import math
 import os
 import time
+import traceback
 import wave
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -42,6 +44,29 @@ def decode(data):
     return np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768
 
 
+def decode_batch(decoder, encoded, lengths, count):
+    decode = decoder.rnnt_decoder_predictions_tensor
+    try:
+        return decode(encoded, lengths, return_hypotheses=True), False
+    except RuntimeError as exc:
+        # NeMo may be unable to map subword tokens onto word boundaries.
+        # Keep mixed batches on the isolation path so other scores are unchanged.
+        if count != 1 or "word-level confidence aggregation" not in str(exc):
+            raise
+    # The queue has a single inference consumer. Restore both options even if
+    # the second decode fails. Never log the exception (it includes speech).
+    word, token = decoder.preserve_word_confidence, decoder.preserve_token_confidence
+    try:
+        decoder.preserve_word_confidence = False
+        decoder.preserve_token_confidence = True
+        items = decode(encoded, lengths, return_hypotheses=True)
+        logging.getLogger("uvicorn.error").info("Parakeet recovered word alignment with token scores")
+        return items, True
+    finally:
+        decoder.preserve_word_confidence = word
+        decoder.preserve_token_confidence = token
+
+
 def infer(model, jobs):
     start = time.monotonic()
     with torch.inference_mode():
@@ -53,16 +78,20 @@ def infer(model, jobs):
             input_signal=torch.from_numpy(samples).to(model.device),
             input_signal_length=torch.from_numpy(lengths).to(model.device),
         )
-        items = model.decoding.rnnt_decoder_predictions_tensor(
-            encoded, encoded_lengths, return_hypotheses=True,
-        )
+        items, token_only = decode_batch(model.decoding, encoded, encoded_lengths, len(jobs))
     torch.cuda.synchronize()
     elapsed = time.monotonic() - start
     if len(items) != len(jobs):
         raise RuntimeError("Parakeet returned an incomplete batch")
     results = []
     for job, item in zip(jobs, items):
-        scores = [float(s) for s in (getattr(item, "word_confidence", None) or [])]
+        field = "token_confidence" if token_only else "word_confidence"
+        scores = [float(s) for s in (getattr(item, field, None) or [])]
+        if token_only and item.text:
+            if not scores or not all(map(math.isfinite, scores)):
+                raise RuntimeError("Missing token confidence")
+            # A low-confidence token must not become trusted by averaging.
+            scores = [min(scores)]
         results.append(dict(text=item.text, confidence=sum(scores) / len(scores)
                             if scores and all(map(math.isfinite, scores)) else None,
                             stt_seconds=round(elapsed, 4),
@@ -100,15 +129,45 @@ async def schedule(model, queue):
         pending = [job for job in pending if id(job) not in selected]
         if not jobs:
             continue
-        try:
-            results = await asyncio.to_thread(infer, model, jobs)
-            for job, result in zip(jobs, results):
+        await run_batch(model, jobs)
+
+
+async def run_batch(model, jobs):
+    try:
+        results = await asyncio.to_thread(infer, model, jobs)
+    except Exception as exc:
+        # Avoid logging customer audio, transcript or exception text.
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        logging.warning("Parakeet batch failed: %s size=%d site=%s:%d",
+                        type(exc).__name__, len(jobs), frame.name, frame.lineno)
+    else:
+        for job, result in zip(jobs, results):
+            if not job.reply.done():
+                job.reply.set_result(result)
+        return
+
+    # Isolate a bad input without retrying an entire mixed batch. One short
+    # recovery window for the batch keeps later callers from being starved.
+    deadline = time.monotonic() + 0.65
+    for job in jobs:
+        if job.reply.done():
+            continue
+        if time.monotonic() < deadline and time.monotonic() - job.queued < 2.4:
+            try:
+                pad = min(3200, max(0, (21 * 16000 - len(job.audio)) // 2))
+                retry = Job(np.pad(job.audio, pad), job.reply, job.queued, job.confirmation)
+                result, = await asyncio.to_thread(infer, model, [retry])
+            except Exception as exc:
+                frame = traceback.extract_tb(exc.__traceback__)[-1]
+                logging.warning("Parakeet isolated retry failed: %s site=%s:%d",
+                                type(exc).__name__, frame.name, frame.lineno)
+            else:
                 if not job.reply.done():
                     job.reply.set_result(result)
-        except Exception:
-            for job in jobs:
-                if not job.reply.done():
-                    job.reply.set_exception(RuntimeError("Parakeet batch failed"))
+                    logging.getLogger("uvicorn.error").info("Parakeet isolated retry recovered")
+                continue
+        if not job.reply.done():
+            job.reply.set_exception(RuntimeError("Parakeet batch failed"))
 
 
 @asynccontextmanager

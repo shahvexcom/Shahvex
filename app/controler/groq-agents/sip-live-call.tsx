@@ -3,13 +3,13 @@
 import { useEffect, useRef, useState } from "react";
 import { CallFacts, CallIdentity, CallTurn } from "./call-modal-content";
 import { ConsoleModal } from "./console";
-import { sipOutcome } from "./ready-outcomes";
+import { sipBadge } from "./ready-outcomes";
 import { LiveCallListener } from "@/lib/live-call-listener";
 import styles from "./page.module.css";
 
 const endpoint = "/api/admin/groq-console/sip";
 type Snapshot = { customerPhone?:string; id: string; active: boolean; recording: boolean; startedAt: string; endedAt?: string;
-  reason?: string; phase?:string; customer?:string; lead?:string; transcript: {role:string; text:string; at?:string}[] };
+  cause?:string; reason?: string; phase?:string; customer?:string; lead?:string; transcript: {role:string; text:string; at?:string}[] };
 
 export function callDuration(startedAt: string, now: number) {
   const seconds = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
@@ -77,7 +77,7 @@ export function SipLiveCall({ id, agentId, name, avatar, campaign, close }: {
     } catch (error) { setActionError(error instanceof Error ? error.message : "Call could not be ended"); setEnding(false); }
   }
 
-  const outcome=call?.active ? {label:call.phase??"On call",tone:"silence"} : call?.reason ? sipOutcome(call.reason) : undefined;
+  const outcome=call?.active ? {label:call.phase??"On call",tone:"silence"} : call?.reason ? sipBadge(call.reason,call.cause) : undefined;
   return <ConsoleModal call title="Live Call" close={close}
     summary={<CallIdentity name={name} avatar={avatar} integration="SIP" outcome={outcome} />}>
     <div className={styles.callColumns}>

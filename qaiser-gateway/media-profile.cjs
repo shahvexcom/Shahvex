@@ -6,12 +6,12 @@ const { loadSilero } = require('../deployment/vicidial-bridge/initial-audio.cjs'
 const shortReplies = new Set(['hello', 'yes', 'no', 'okay', 'ok']);
 const words = text => typeof text === 'string' && text.replace(/’/g, "'").toLowerCase().match(/[a-z]+(?:'[a-z]+)*/g)?.join(' ');
 
-async function hasIndependentSpeech(pcm, score) {
+async function hasIndependentSpeech(pcm, score, minimumFrames = 5, startByte = 0) {
   let consecutive = 0;
   for (let offset = 0; offset + 512 <= pcm.length; offset += 512) {
     const probability = await score(pcm.subarray(offset, offset + 512));
-    consecutive = probability >= 0.5 ? consecutive + 1 : 0;
-    if (consecutive >= 5) return true;
+    consecutive = offset + 512 > startByte && probability >= 0.5 ? consecutive + 1 : 0;
+    if (consecutive >= minimumFrames) return true;
   }
   return false;
 }

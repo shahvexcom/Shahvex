@@ -167,7 +167,7 @@ function createCallAnswer({ spoolDir, env = process.env, overrides = {} }) {
       const start = performance.now() - Math.max(0, Date.now() - connectedAt);
       const entry = {
         id, start, hangup, canHangup, queued: 0, signals: new Set(), transcripts: [],
-        startedAt: new Date().toISOString(), answeredAt: new Date(connectedAt).toISOString(),
+        startedAt: new Date().toISOString(), answeredAt: new Date(Number.isFinite(connectedAt)?connectedAt:Date.now()).toISOString(),
         auditReason: active ? undefined : 'detector_unavailable',
       };
       if (mode === 'shadow') shadowCalls.set(id, entry);
@@ -228,7 +228,7 @@ function createCallAnswer({ spoolDir, env = process.env, overrides = {} }) {
       if (mode !== 'shadow' || shadowCalls.has(id)) return;
       const entry = {
         id, start: performance.now(), signals: new Set(), transcripts: [],
-        startedAt: new Date().toISOString(), answeredAt: new Date(connectedAt).toISOString(),
+        startedAt: new Date().toISOString(), answeredAt: new Date(Number.isFinite(connectedAt)?connectedAt:Date.now()).toISOString(),
         canHangup: () => false,
       };
       shadowCalls.set(id, entry);

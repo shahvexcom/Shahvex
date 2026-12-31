@@ -20,10 +20,54 @@ function actions(db,scope,client=()=>officeRequest(db,scope)){
       item&&item.consent===undefined&&item.scriptQualified===true&&item.stage==='submitting'&&
       Object.keys(item.qualifications||{}).length>0;
   }
-  const authorized=(call,turn)=>bound(call)&&turn&&call.handoffTurn===turn&&!call.closing&&
-    transferAuthorized(call,call.history.actions?.at(-1))&&call.history.actions.at(-1).action==='transfer'&&
-    call.history.actions.at(-1).turnId===turn&&
-    Object.values(call.history.actions.at(-1).qualifications||{}).every(value=>value==='PASS');
+  function silentRoute(call,item){
+    if(!require('./bots.cjs').usesPitchFlow(call.agent.campaignId,call.agent.connectionId)||item.stage!=='submitting'||item.consent!==undefined||
+       !call.compiled.transferGroup||!call.compiled.mandatory||!Number.isInteger(item.position))return false;
+    const plan=require('./bots.cjs').campaignPlan(call.compiled.mandatory,call.agent.campaignId,call.agent.connectionId);
+    if(!plan.allowTransfer||plan.explicitConsent||plan.requireQualifiedRequest)return false;
+    const step=plan.steps[item.position];
+    const value=item.answers?.[step?.id];
+    if(item.reason==='qualification_speech')return Boolean(plan.pitchRules&&step?.qualifying&&
+      value==='UNKNOWN'&&item.qualifications?.[step.id]==='UNKNOWN'&&item.verifiedSpeech===true);
+    if(item.reason==='qualification_reply')return Boolean(step?.qualifying&&
+      typeof value==='string'&&value.trim()&&value!=='UNKNOWN'&&item.qualifications?.[step.id]==='UNKNOWN');
+    const target=step?.qualifying?step:plan.steps.find(q=>q.qualifying);
+    if(!plan.pitchRules||!target||item.qualifications?.[target.id]!=='UNKNOWN')return false;
+    if(item.reason==='script_silence')return false;
+    return ['rebuttal_complete','unmatched_question'].includes(item.reason)&&
+      (step||item.position===-1)&&Boolean(call.history.transcript?.some(t=>t.role==='user'&&t.text.trim()));
+  }
+  function ageAllowed(call,item){
+    if(call.agent.campaignId!=='BOTS1')return true;
+    const plan=require('./bots.cjs').campaignPlan(call.compiled.mandatory,'BOTS1',call.agent.connectionId);
+    if(!plan.steps.some(q=>q.id==='age'))return true;
+    return item.agePlayed===true&&item.asked?.age>0&&item.qualifications?.age==='PASS'&&
+      ['yes','no'].includes(item.answers?.age);
+  }
+  function completedScript(call,item){
+    const {campaignId,connectionId}=call.agent;
+    const bots=require('./bots.cjs');
+    if(!call.compiled.mandatory||
+       item.stage!=='submitting'||item.consent===false)return false;
+    const plan=bots.campaignPlan(call.compiled.mandatory,campaignId,connectionId,false);
+    if(!plan.allowTransfer||plan.explicitConsent&&item.consent!==true||
+       item.position!==plan.steps.length||!Array.isArray(item.completed))return false;
+    const {norm}=require('./script-plan.cjs');
+    const steps=plan.steps.filter(q=>!q.when||norm(item.answers?.[q.when.id])===q.when.value);
+    return steps.length>0&&steps.length===item.completed.length&&steps.every((q,i)=>
+      item.completed[i]===q.id&&item.asked?.[q.id]===1&&typeof item.answers?.[q.id]==='string'&&
+      item.answers[q.id].trim()&&(q.id!=='age'||item.agePlayed===true));
+  }
+  function authorized(call,turn){
+    if(!bound(call)||!turn||call.handoffTurn!==turn||call.closing)return false;
+    const item=call.history.actions?.at(-1);
+    if(item?.action!=='transfer'||item.turnId!==turn)return false;
+    if(require('./bots.cjs').uninterrupted(call.agent.campaignId,call.compiled.faqInterruptions))
+      return item.reason==='script_complete'&&completedScript(call,item);
+    return item.reason!=='script_complete'&&ageAllowed(call,item)&&
+      (silentRoute(call,item)||transferAuthorized(call,item)&&
+       Object.values(item.qualifications||{}).every(value=>value==='PASS'));
+  }
   async function prepare(call,turn){
     const group=call.compiled?.transferGroup;
     if(!authorized(call,turn)||!group||!/^[\w-]{2,20}$/.test(group))return;
@@ -67,6 +111,8 @@ function actions(db,scope,client=()=>officeRequest(db,scope)){
       }
       const body=await api.api({function:'logged_in_agents',campaigns:campaign,stage:'pipe',header:'YES'});
       if(classify(body,scope,m,campaign)!=='matched'||call.closing||transfer&&!authorized(call,turn))return fail('identity_changed');
+      const blocked=transfer && call.transferBlocked?.();
+      if(blocked)return fail(blocked);
       report('dispatching',{turn});
       dispatched=true;
       const response=await api.api({function:'ra_call_control',agent_user:m.remote,value:m.nativeCallId,stage,

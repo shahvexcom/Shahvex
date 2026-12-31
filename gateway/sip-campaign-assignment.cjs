@@ -12,11 +12,11 @@ const selectRoute = (publication=false)=>`
 const routeLookup=selectRoute();
 const routeLookupWithPublication=selectRoute(true);
 
-async function withAssignmentLock(database, operation) {
+async function withAssignmentLock(database, operation, opening) {
   const tx = await database.connect();
   try {
-    await tx.query('BEGIN');
-    const result = await operation(tx);
+    const initial = await tx.query(opening || 'BEGIN');
+    const result = await operation(tx, initial);
     await tx.query('COMMIT');
     return result;
   } catch (error) {
@@ -90,28 +90,21 @@ async function currentSipRoutes(database, connection) {
   return rows;
 }
 
+const simpleId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+function literals(sql, values) {
+  return sql.replace(/\$(\d+)/g, (_, index) => {
+    const value = values[Number(index)-1];
+    if (!simpleId(value)) throw Error('Invalid SIP identifier');
+    return require('pg').escapeLiteral(value);
+  });
+}
+
 async function withSipAdmission(database, route, admit) {
   let call;
   try {
-    await withAssignmentLock(database, async tx => {
-      if(route.capacity){
-        // Lock the agent first. Count leases in a separate statement so a waiter
-        // sees the previous holder's commit under READ COMMITTED.
-        const locked=await tx.query(`WITH agent AS MATERIALIZED (
-          SELECT id FROM agents WHERE id=$1 AND deleted_at IS NULL FOR UPDATE
-        ) SELECT pg_advisory_xact_lock(hashtext('sip-capacity')) FROM agent`,[route.id]);
-        if(locked.rowCount!==1)throw Error('Unavailable SIP agent');
-        const binding=await tx.query(`SELECT (SELECT count(*)::int FROM sip_campaign_call_leases) AS active
-          FROM sip_connection_settings WHERE connection_id=$1 AND settings->>'destination'=$2
-          AND verified_at IS NOT NULL FOR SHARE`,[route.connection,route.extension]);
-        if(binding.rowCount!==1)throw Error('Unverified SIP binding');
-        if(binding.rows[0].active>=route.capacity())throw Error('SIP capacity reached');
-      }else{
-        await tx.query('SELECT id FROM agents WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [route.id]);
-      }
-      // Read the exact campaign we lock for admission, avoiding another
-      // network round trip while holding the global capacity lock.
-      const { rowCount,rows } = await tx.query(`
+    const params = [route.id, route.connection, route.campaign, route.extension, route.remote, route.reservation];
+    const lock = 'SELECT id FROM agents WHERE id=$1 AND deleted_at IS NULL FOR UPDATE';
+    const lookup = `
         ${routeLookupWithPublication}
         JOIN campaign_agent_assignments a ON a.agent_id=r.agent_id AND a.campaign_id=d.id AND a.owner_id=d.owner_id
         JOIN voip_agent_assignments b ON b.agent_id=r.agent_id AND b.owner_id=d.owner_id
@@ -128,11 +121,43 @@ async function withSipAdmission(database, route, admit) {
           AND NOT EXISTS (SELECT 1 FROM ai_agent_runtime_states s WHERE s.agent_id=r.agent_id AND s.call_id IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM agent_calls c WHERE c.agent_id=r.agent_id AND c.status IN ('INITIATED','RINGING','ANSWERED'))
           FOR SHARE OF d
-      `, [route.id, route.connection, route.campaign, route.extension, route.remote, route.reservation]);
+      `;
+    // PostgreSQL simple queries can carry multiple statements in one trip.
+    // Keep separate READ COMMITTED snapshots after each lock. Only internal
+    // identifiers qualify, all other values stay on the parameterized path.
+    const batch = route.capacity && params.every(simpleId);
+    const opening = batch ? 'BEGIN ISOLATION LEVEL READ COMMITTED; ' +
+      literals(lock, params) + '; ' + literals(lookup, params) : undefined;
+    await withAssignmentLock(database, async (tx, initial) => {
+      const locked = batch ? initial[1] : await tx.query(lock, [route.id]);
+      if (route.capacity && locked.rowCount !== 1) throw Error('Unavailable SIP agent');
+      const { rowCount,rows } = batch ? initial[2] : await tx.query(lookup, params);
       if (rowCount !== 1) throw Error('No compatible active SIP campaign assignment.');
       call = await admit(tx,rows?.[0]);
-      await tx.query('INSERT INTO sip_campaign_call_leases(agent_id,call_id) VALUES($1,$2)', [route.id, call.callId]);
-    });
+      if(route.capacity){
+        // The count must use a fresh READ COMMITTED snapshot *after* lock acquisition.
+        // Keep the global lock only for the insert and commit, never script compilation.
+        const serialize = "SELECT pg_advisory_xact_lock(hashtext('sip-capacity'))";
+        const insert=`INSERT INTO sip_campaign_call_leases(agent_id,call_id)
+          SELECT $1,$2 FROM sip_connection_settings
+          WHERE connection_id=$3 AND settings->>'destination'=$4 AND verified_at IS NOT NULL
+            AND (SELECT count(*) FROM sip_campaign_call_leases)<$5
+          FOR SHARE`;
+        let lease;
+        if (batch && simpleId(call.callId)) {
+          const limit = route.capacity();
+          if (!Number.isSafeInteger(limit) || limit < 1) throw Error('Invalid capacity');
+          const args = [route.id,call.callId,route.connection,route.extension,String(limit)];
+          [,lease] = await tx.query(serialize + '; ' + literals(insert, args));
+        } else {
+          await tx.query(serialize);
+          lease = await tx.query(insert,[route.id,call.callId,route.connection,route.extension,route.capacity()]);
+        }
+        if(lease.rowCount!==1)throw Error('Capacity or verified binding unavailable');
+      }else{
+        await tx.query('INSERT INTO sip_campaign_call_leases(agent_id,call_id) VALUES($1,$2)', [route.id, call.callId]);
+      }
+    }, opening);
     const release=call.release.bind(call);
     return {...call,release(){
       const released=release();

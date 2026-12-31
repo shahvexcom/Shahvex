@@ -81,7 +81,7 @@ async function warmHybrid(compiled, port, speed = 1.10, campaign, revision) {
   for (const speech of texts) {
     if (!speech || speech.length > 240) continue;
     const text = render(speech).trim();
-    const key = cache.key({text,voice:'lauren:pocket-18m-2026-10:0febb94a:' + campaignCacheRevision(campaign,revision,playback.cacheRevision),emotion:'neutral'});
+    const key = cache.key({text,voice:'lauren:pocket-18m-2026-10:17967426:' + campaignCacheRevision(campaign,revision,playback.cacheRevision),emotion:'neutral'});
     if (cache.get(key)) { prepared++; continue; }
     const response = await playback.engine(8767,'/stream',{
       method:'POST',headers:{'Content-Type':'application/json'},

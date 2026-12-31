@@ -188,7 +188,7 @@ export async function contextualQuestionReply(
     )
       return "Wedding planning is a little outside my job description! Let's get back to helping you.";
     if (/\b(?:are you (?:a )?smoker|do you smoke|you smoking)\b/i.test(text))
-      return "I don't smoke; I'm an AI assistant. Smoking can harm the lungs and heart, and quitting is good for your health.";
+      return "I don't smoke; I'm an istant. Smoking can harm the lungs and heart, and quitting is good for your health.";
     return;
   }
   const source = [config.knowledge, config.instructions, config.script].join(

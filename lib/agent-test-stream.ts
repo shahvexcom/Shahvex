@@ -125,7 +125,7 @@ export async function streamAgentReply({ preparedCampaignAudio = false, traceSyn
           : /^how are you doing today[?!.]*$/i.test(text.trim()) ? 3840 : 2;
         for (let attempt = 0; attempt < 3; attempt++) {
           const version = voice !== "lauren" ? voice : process.env.SHAHVEX_QAISER_TTS === "pocket"
-            ? "lauren:pocket-18m-2026-10:0febb94a" : "lauren:reference-flow-v1";
+            ? "lauren:pocket-18m-2026-10:17967426" : "lauren:reference-flow-v1";
           const cacheKey = audioCache.key({text,voice:cacheRevision ? `${version}:${cacheRevision}` : version,emotion});
           const warmedCampaignPcm = preparedCampaignAudio ? openingPcmCache.get(cacheKey) : undefined;
           const cachedPcm=cacheAudio ? warmedCampaignPcm ?? audioCache.get(cacheKey) : undefined;
